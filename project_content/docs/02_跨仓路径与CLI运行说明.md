@@ -34,7 +34,7 @@ V4 起 `sim_config.json` 顶层新增三个运行目录键，正式默认分别�
 | 参数 | 说明 |
 | --- | --- |
 | `--config <path>` | 模拟配置路径（默认 `project_content/config/sim_config.json`） |
-| `--as-of YYYY-MM-DD` | 截止交易日（默认按北京时间与 BS-01 日历取最新完成交易日；当日为交易日且未过北京时间 15:30 时不推进当日） |
+| `--as-of YYYY-MM-DD` | 截止交易日（默认按北京时间日期与 BS-01 日历取最新交易日；不设置固定时钟门禁） |
 | `--from-scratch` | 忽略检查点，从本轮起算日重放并覆盖输出 |
 | `--dry-run` | 只计算并输出终端摘要，不写任何文件（configs/output/archive 均不落盘） |
 

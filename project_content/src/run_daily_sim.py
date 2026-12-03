@@ -1,7 +1,7 @@
 """Unified daily entry: loop active symbols, account each independently (V4).
 
-运行底线（V4 保留）：同日不重复记账；交易日北京时间 15:30 后才正式推进当日；
-目标日真实日线齐备（缺数据停止该标的记账，不以旧价格推进）；分红拆股准确
+运行底线（V4 保留）：同日不重复记账；目标日真实日线齐备（缺数据停止该标的记账，
+不以旧价格推进）；分红拆股准确
 （公司行为台账门禁保留）。退出/恢复/改本金按轮归档 archive_dir/rounds/<ticker>/，
 不造卖单、不倒改历史；组合资金增减不算盈亏。
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import sys
@@ -56,7 +56,6 @@ from src.reporter import (
 )
 
 CHINA_TZ = timezone(timedelta(hours=8))
-FORMAL_ADVANCE_TIME = time(15, 30)
 
 SYMBOL_CONFIG_ORDER = (
     "ticker", "start_date", "initial_capital", "commission_rate",
@@ -71,7 +70,7 @@ def _beijing_now() -> datetime:
 def resolve_target_date(
     as_of: str | None, trading_dates: Sequence[str], now: datetime,
 ) -> str:
-    """Pick the latest accounting date; today advances only after Beijing 15:30."""
+    """Pick the latest trading date not later than today or the requested as-of date."""
     today = now.date().isoformat()
     if as_of is not None:
         try:
@@ -87,11 +86,6 @@ def resolve_target_date(
         candidates = [day for day in trading_dates if day <= today]
         if not candidates:
             raise ValueError("BS-01 calendar has no trading day on or before today")
-    if candidates[-1] == today and now.time() < FORMAL_ADVANCE_TIME:
-        # 交易日北京时间 15:30 后才正式推进当日（--as-of 同规则；历史日期不受影响）。
-        candidates = candidates[:-1]
-        if not candidates:
-            raise ValueError("BS-01 calendar has no completed trading day before today")
     return candidates[-1]
 
 
@@ -642,7 +636,7 @@ def run_daily_sim(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="sector_paper_sim V4 单标模拟与组合总账统一入口")
     parser.add_argument("--config", type=Path, default=DEFAULT_SIM_CONFIG_PATH, help="模拟配置路径")
-    parser.add_argument("--as-of", help="截止日 YYYY-MM-DD（默认按北京时间与交易日历取最新完成交易日）")
+    parser.add_argument("--as-of", help="截止日 YYYY-MM-DD（默认按北京时间与交易日历取最新交易日）")
     parser.add_argument("--from-scratch", action="store_true", help="忽略检查点，从本轮起算日重放并覆盖")
     parser.add_argument("--dry-run", action="store_true", help="只计算并输出终端摘要，不写任何文件")
     return parser

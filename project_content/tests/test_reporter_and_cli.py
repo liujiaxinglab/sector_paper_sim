@@ -206,35 +206,29 @@ def test_cli_resume_advances_next_day(sim_env):
     assert state["last_processed_date"] == DAYS[3]
 
 
-def test_cli_1530_gate_blocks_today_before_1530(sim_env, monkeypatch):
+def test_cli_default_target_includes_today_before_market_close(sim_env, monkeypatch):
     import src.run_daily_sim as runner
 
-    # 日历覆盖到 2026-12-31，"今天" = 2026-12-03。
+    # 当前时间为 2026-12-03 14:00；不设时间门禁，按交易日历取当天。
     monkeypatch.setattr(
         runner, "_beijing_now", lambda: datetime(2026, 12, 3, 14, 0, tzinfo=CST),
     )
     outcome = run_daily_sim(config_path=write_sim_config(sim_env))
-    assert outcome["target"] == DAYS[2], "15:30 前不得推进当日"
-    monkeypatch.setattr(
-        runner, "_beijing_now", lambda: datetime(2026, 12, 3, 15, 31, tzinfo=CST),
-    )
-    outcome = run_daily_sim(config_path=write_sim_config(sim_env))
     assert outcome["target"] == DAYS[3]
+    assert outcome["incomplete"] == [ACTIVE_B], "缺少目标日行情仍必须停止该标的记账"
+    result_b = next(r for r in outcome["results"] if r["ticker"] == ACTIVE_B)
+    assert result_b["status"] == "NO_DATA"
+    assert not (sim_env["output"] / ACTIVE_B / "state.json").exists()
 
 
-def test_as_of_today_respects_1530_gate_and_history_dates_unaffected(sim_env):
-    # "今天" = 2026-12-03：--as-of 指到今天，15:30 前同样不推进到今天。
+def test_as_of_today_is_not_blocked_by_clock_and_history_dates_unaffected(sim_env):
+    # 当前时间为 2026-12-03 14:00；显式指定当天也直接按数据校验运行。
     early = datetime(2026, 12, 3, 14, 0, tzinfo=CST)
     outcome = run_daily_sim(
         config_path=write_sim_config(sim_env), as_of=DAYS[3], now=early,
     )
-    assert outcome["target"] == DAYS[2], "--as-of 与正常模式同受 15:30 门禁约束"
-    late = datetime(2026, 12, 3, 15, 31, tzinfo=CST)
-    outcome = run_daily_sim(
-        config_path=write_sim_config(sim_env), as_of=DAYS[3], now=late,
-    )
     assert outcome["target"] == DAYS[3]
-    # 历史日期不受影响。
+    # 历史日期仍按显式截止日运行。
     outcome = run_daily_sim(
         config_path=write_sim_config(sim_env), as_of=DAYS[1], now=early,
     )
