@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from src.data_loader import (
     build_forward_adjusted_daily,
@@ -79,6 +79,39 @@ def load_symbol_ledgers(
     ledgers: list[SymbolLedger] = []
     for ticker in watchlist["active"]:
         symbol_dir = output_dir / ticker
+        state_path = symbol_dir / "state.json"
+        if not state_path.is_file():
+            continue
+        info = watchlist["symbols"].get(ticker, {})
+        ledgers.append(
+            SymbolLedger(
+                ticker=ticker,
+                name=str(info.get("name") or ""),
+                trade_ticker=info.get("trade_ticker"),
+                state=load_state_json(state_path),
+                nav_rows=read_csv_rows(symbol_dir / "nav_daily.csv", NAV_CSV_COLUMNS),
+                trades=read_csv_rows(symbol_dir / "trades.csv", TRADES_CSV_COLUMNS),
+            )
+        )
+    return ledgers
+
+
+def load_pending_exit_ledgers(
+    config: Mapping[str, Any], watchlist: Mapping[str, Any],
+) -> list[SymbolLedger]:
+    """已退出 active 但同日尚未归档的账本（退出冻结推迟至下一未记账交易日）。
+
+    目标日已完成记账的退出标的同日不归档，其当日已记账收益与统计仍须计入组合
+    历史、总资产与各表；此处从 output_dir 读取这些未归档退出标的的账本。
+    """
+    output_dir = Path(config["output_dir"])
+    ledgers: list[SymbolLedger] = []
+    if not output_dir.is_dir():
+        return ledgers
+    for symbol_dir in sorted(output_dir.iterdir()):
+        ticker = symbol_dir.name
+        if not symbol_dir.is_dir() or ticker in watchlist["active"]:
+            continue
         state_path = symbol_dir / "state.json"
         if not state_path.is_file():
             continue
@@ -559,8 +592,17 @@ def build_and_save_summary(
     target: str,
     *,
     now: Any = None,
+    deferred_new: Sequence[str] = (),
 ) -> dict[str, Any]:
-    ledgers = load_symbol_ledgers(config, watchlist)
+    deferred_new_set = set(deferred_new)
+    ledgers = sorted(
+        [
+            *load_symbol_ledgers(config, watchlist),
+            # 同日未归档退出标的：其历史账本仍计入组合序列与各表，不丢当日已记账收益。
+            *load_pending_exit_ledgers(config, watchlist),
+        ],
+        key=lambda ledger: ledger.ticker,
+    )
     archived_ledgers = load_archived_ledgers(config, watchlist)
     all_ledgers = [*archived_ledgers, *ledgers]
     output_dir = Path(config["output_dir"])
@@ -606,7 +648,8 @@ def build_and_save_summary(
         latest_archived[ledger.ticker] = ledger
     still_missing = [
         ticker for ticker in missing_ledgers
-        if not (
+        if ticker not in deferred_new_set
+        and not (
             ticker in latest_archived
             and (latest_archived[ticker].last_processed_date or "") >= target
         )
@@ -621,7 +664,7 @@ def build_and_save_summary(
         "",
         f"- 目标交易日 {target}",
         f"- 在跟 active 标的 {len(watchlist['active'])} 只，"
-        f"其中已入账 {len(watchlist['active']) - len(incomplete)} 只",
+        f"其中已入账 {len(watchlist['active']) - len(incomplete) - len(deferred_new_set)} 只",
         f"- 生成时间 {generated_text}",
     ]
     if incomplete:
@@ -631,6 +674,11 @@ def build_and_save_summary(
         )
     else:
         lines.append(f"- 数据完整性：全部 active 标的已推进到 {target}")
+    if deferred_new_set:
+        lines.append(
+            f"- 备注：新增标的 {'、'.join(sorted(deferred_new_set))} 目标日组合已完成记账，"
+            "推迟至下一未记账交易日起算建账，本日不计入"
+        )
     lines.extend([
         "",
         "口径：日收益=当日所有 active 标的投资盈亏之和/同一范围期初资产之和；"

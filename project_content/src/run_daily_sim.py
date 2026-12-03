@@ -167,6 +167,43 @@ def _next_trading_day(trading_dates: Sequence[str], after: str) -> str | None:
     return next((day for day in trading_dates if day > after), None)
 
 
+def _peer_target_coverage(
+    output_dir: Path, archive_dir: Path, configs_dir: Path, ticker: str, target: str,
+) -> str:
+    """在跟标的对目标日的覆盖状态：covered / lagging / new（无历史全新标的）。"""
+    state_path = output_dir / ticker / "state.json"
+    if state_path.is_file():
+        last = load_state_json(state_path).get("last_processed_date")
+        if isinstance(last, str) and last >= target:
+            return "covered"
+        return "lagging"
+    if (_latest_archived_last_date(archive_dir, ticker) or "") >= target:
+        return "covered"
+    if (configs_dir / f"{ticker}.json").is_file():
+        # 已参与过运行（如缺数据未建账）但尚未记账到目标日：按未完成处理。
+        return "lagging"
+    return "new"
+
+
+def _portfolio_day_completed(
+    output_dir: Path, archive_dir: Path, configs_dir: Path,
+    active: Sequence[str], target: str,
+) -> bool:
+    """目标日组合记账是否已完成（区别于未完整记账的临时总账）。
+
+    以现有 state.json / 归档轮检查点 / configs/<ticker>.json 为口径：存在非全新
+    在跟标的、且全部非全新在跟标的检查点已达目标日，即视为目标日已完成；全新
+    标的（从未参与运行、无历史）不参与判定，避免把新增标的自己当作未完成证据，
+    也避免把缺数据未建账的既有标的误当成全新标的而永久锁住该日。
+    """
+    peers = [
+        _peer_target_coverage(output_dir, archive_dir, configs_dir, ticker, target)
+        for ticker in active
+    ]
+    established = [c for c in peers if c != "new"]
+    return bool(established) and all(c == "covered" for c in established)
+
+
 def ensure_symbol_config(
     configs_dir: Path, ticker: str, defaults: Mapping[str, Any], *, dry_run: bool,
 ) -> dict[str, Any]:
@@ -248,6 +285,7 @@ def run_symbol_round(
     *,
     dry_run: bool,
     from_scratch: bool,
+    portfolio_day_completed: bool = False,
 ) -> dict[str, Any]:
     """Account one active symbol through ``target``; missing data stops its ledger."""
     defaults = config["account_defaults"]
@@ -279,6 +317,9 @@ def run_symbol_round(
     data_end = bundle.metadata["data_end_date"]
     effective_end = min(target, data_end)
     trading_dates = bundle.authoritative_trading_dates
+    # 改本金待执行的归档与 start_date 重置：推迟到公司行为门禁通过之后再执行，
+    # 门禁未过则一切轮次变更不发生。
+    pending_round_reset = False
 
     if state is not None:
         saved_capital = float(state["initial_capital"])
@@ -312,12 +353,7 @@ def run_symbol_round(
                     ),
                 }
             if not dry_run:
-                destination = archive_round(output_dir, archive_dir, ticker)
-                _reset_symbol_start_date(configs_dir, ticker)
-                print(
-                    f"[改本金] {ticker} 旧轮已归档至 {destination}，"
-                    f"自 {switch_day or '下一有效交易日'} 以新本金另起一轮"
-                )
+                pending_round_reset = True
             state = None
             round_start = switch_day
 
@@ -365,6 +401,19 @@ def run_symbol_round(
                 "effective_end": effective_end,
             }
         else:
+            if portfolio_day_completed:
+                # 目标日组合已完成记账：同日新增的无历史 active 标的推迟至下一
+                # 未记账交易日起算，不建当日账本、不覆写已完成日组合历史。
+                return {
+                    "ticker": ticker,
+                    "status": "SKIPPED",
+                    "reason": (
+                        f"目标日 {target} 组合已完成记账；新增标的推迟至下一未记账"
+                        "交易日起算，本日不建账"
+                    ),
+                    "last_processed_date": None,
+                    "deferred_new": True,
+                }
             round_start = target
 
     gate = assess_corporate_actions_gate(
@@ -379,6 +428,15 @@ def run_symbol_round(
             "reasons": gate["reasons"],
             "effective_end": effective_end,
         }
+
+    if pending_round_reset:
+        # 门禁通过后才归档旧轮并清 start_date（归档不得早于 assess_corporate_actions_gate）。
+        destination = archive_round(output_dir, archive_dir, ticker)
+        _reset_symbol_start_date(configs_dir, ticker)
+        print(
+            f"[改本金] {ticker} 旧轮已归档至 {destination}，"
+            f"自 {round_start} 以新本金另起一轮"
+        )
 
     if state is None and not dry_run:
         # 起算日决策已定（首次起算=目标日 / 恢复或改本金=下一未记账交易日）且回写。
@@ -478,14 +536,28 @@ def run_daily_sim(
     configs_dir = Path(config["configs_dir"])
     output_dir = Path(config["output_dir"])
     archive_dir = Path(config["archive_dir"])
+    portfolio_day_completed = _portfolio_day_completed(
+        output_dir, archive_dir, configs_dir, watchlist["active"], target
+    )
     if not dry_run:
         configs_dir.mkdir(parents=True, exist_ok=True)
         output_dir.mkdir(parents=True, exist_ok=True)
         (archive_dir / "rounds").mkdir(parents=True, exist_ok=True)
 
         # 退出 active 的标的：按最后记账资产冻结归档，不造卖单，不倒改历史。
+        # 目标日已完成记账的退出同日不归档、不清 start_date，留待下一未记账
+        # 交易日再归档冻结；组合汇总仍纳入该未归档退出标的的历史账本。
         for existing in sorted(output_dir.iterdir()):
             if existing.is_dir() and existing.name not in watchlist["active"]:
+                state_path = existing / "state.json"
+                if state_path.is_file():
+                    last = load_state_json(state_path).get("last_processed_date")
+                    if isinstance(last, str) and last >= target:
+                        print(
+                            f"[退出] {existing.name} 目标日 {target} 已完成记账，"
+                            "归档冻结推迟至下一未记账交易日"
+                        )
+                        continue
                 destination = archive_round(output_dir, archive_dir, existing.name)
                 if destination is not None:
                     _reset_symbol_start_date(configs_dir, existing.name)
@@ -497,7 +569,8 @@ def run_daily_sim(
         try:
             results.append(
                 run_symbol_round(
-                    config, ticker, target, now, dry_run=dry_run, from_scratch=from_scratch
+                    config, ticker, target, now, dry_run=dry_run, from_scratch=from_scratch,
+                    portfolio_day_completed=portfolio_day_completed,
                 )
             )
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
@@ -505,9 +578,12 @@ def run_daily_sim(
             print(f"[运行失败] {ticker}: {exc}", file=sys.stderr)
             results.append({"ticker": ticker, "status": "FAILED", "reason": str(exc)})
 
+    deferred_new = [r["ticker"] for r in results if r.get("deferred_new")]
     summary_result: dict[str, Any] | None = None
     if not dry_run:
-        summary_result = build_and_save_summary(config, watchlist, target, now=now)
+        summary_result = build_and_save_summary(
+            config, watchlist, target, now=now, deferred_new=deferred_new,
+        )
 
     incomplete = [
         r["ticker"] for r in results

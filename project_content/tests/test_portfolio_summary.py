@@ -562,3 +562,29 @@ def test_summary_all_exited_keeps_history_and_previous_nav(sim_env):
     c_cells = summary_row_cells(summary, "## 组合汇总", "| C |", "## 单标的策略战绩表")
     assert c_cells[2] == "0.00" and c_cells[1] == "0", "无在跟资金时在跟数量为 0"
     assert c_cells[9] == f"{float(last_c_nav):.6f}", "净值保持前日值，不重置为 1"
+
+
+def test_summary_same_day_exit_keeps_tables_and_daily_rows(sim_env):
+    """同日退出重跑（未归档退出标的）：组合汇总/战绩/持仓表仍含其当日已记账数据。"""
+    cli_run(sim_env, as_of=DAYS[2])
+    summary_before = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    daily_before = (sim_env["output"] / "summary_daily.csv").read_text(encoding="utf-8")
+    c_before = summary_row_cells(
+        summary_before, "## 组合汇总", "| C |", "## 单标的策略战绩表"
+    )
+    write_watchlist(sim_env, {ACTIVE_A: "active", ACTIVE_B: "watch"})
+    cli_run(sim_env, as_of=DAYS[2])
+    summary_after = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    assert (sim_env["output"] / "summary_daily.csv").read_text(
+        encoding="utf-8"
+    ) == daily_before, "同日退出不得改变 summary_daily.csv 任何一行"
+    c_after = summary_row_cells(
+        summary_after, "## 组合汇总", "| C |", "## 单标的策略战绩表"
+    )
+    assert c_after[1] == c_before[1], "在跟数量保持退出当日口径（未归档退出标的仍计入）"
+    assert c_after[2] == c_before[2], "总资产含未归档退出标的已记账权益"
+    assert c_after[7] == c_before[7], "当日盈亏不丢失退出标的已记账收益"
+    war_after = summary_after.split("## 单标的策略战绩表")[1].split(
+        "## 持仓与明日参考触发价表"
+    )[0]
+    assert ACTIVE_B in war_after, "战绩表保留未归档退出标的"
