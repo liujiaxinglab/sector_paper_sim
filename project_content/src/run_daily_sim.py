@@ -74,12 +74,12 @@ def resolve_target_date(
         candidates = [day for day in trading_dates if day <= as_of]
         if not candidates:
             raise ValueError(f"--as-of {as_of} precedes the loaded BS-01 calendar")
-        return candidates[-1]
-    candidates = [day for day in trading_dates if day <= today]
-    if not candidates:
-        raise ValueError("BS-01 calendar has no trading day on or before today")
+    else:
+        candidates = [day for day in trading_dates if day <= today]
+        if not candidates:
+            raise ValueError("BS-01 calendar has no trading day on or before today")
     if candidates[-1] == today and now.time() < FORMAL_ADVANCE_TIME:
-        # 交易日北京时间 15:30 后才正式推进当日。
+        # 交易日北京时间 15:30 后才正式推进当日（--as-of 同规则；历史日期不受影响）。
         candidates = candidates[:-1]
         if not candidates:
             raise ValueError("BS-01 calendar has no completed trading day before today")
@@ -289,11 +289,26 @@ def run_symbol_round(
     if state is not None and not from_scratch:
         last = engine.last_processed_date
         if last is not None and last >= effective_end:
+            if last >= target:
+                # SKIPPED 仅限真正同日已完成（检查点已达目标交易日）。
+                return {
+                    "ticker": ticker,
+                    "status": "SKIPPED",
+                    "reason": f"同日已完成（检查点 {last} >= 目标 {target}）",
+                    "last_processed_date": last,
+                }
+            # 数据滞后：已推进到行情截止但仍未达目标日，归为未完成并如实汇报。
             return {
                 "ticker": ticker,
-                "status": "SKIPPED",
-                "reason": f"同日已完成（检查点 {last} >= 目标 {effective_end}）",
+                "status": "OK",
+                "round_start": round_start,
                 "last_processed_date": last,
+                "processed_dates": [],
+                "complete": False,
+                "lag_note": (
+                    f"行情/台账截止 {last}，早于目标 {target}；"
+                    "缺数据已停止该标的记账，未以旧价格推进"
+                ),
             }
         previous_nav, previous_trades = _committed_rows(symbol_dir, state)
     else:

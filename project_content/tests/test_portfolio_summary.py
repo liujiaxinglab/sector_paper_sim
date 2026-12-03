@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pytest
 
 from src.data_loader import load_regime_history, load_trade_calendar
 from src.portfolio_summary import (
+    SUMMARY_DAILY_COLUMNS,
     SymbolLedger,
+    _max_drawdown_amount,
     build_and_save_summary,
     compute_portfolio_series,
 )
+from src.reporter import NAV_CSV_COLUMNS, read_csv_rows
 from src.run_daily_sim import run_daily_sim
 
 CST = None  # tests use run() helper from CLI env below
@@ -56,7 +60,8 @@ def make_ledger(
     return SymbolLedger(
         ticker=ticker, name=ticker, trade_ticker=None, state=state,
         nav_rows=[{**row, "nav": row["equity"] / initial_capital, "cash": 0.0,
-                   "market_value": row["equity"]} for row in rows],
+                   "market_value": row["equity"],
+                   "peak_equity": max(initial_capital, row["equity"])} for row in rows],
         trades=trades or [],
     )
 
@@ -204,12 +209,38 @@ from test_reporter_and_cli import (  # noqa: E402
     ACTIVE_A,
     ACTIVE_B,
     DAYS,
+    FULL_DATES,
+    bar_rows,
     sim_env,
+    write_json,
     write_sim_config,
     write_watchlist,
 )
 
 CST = timezone(timedelta(hours=8))
+
+
+def cli_run(env, as_of: str, **kwargs):
+    return run_daily_sim(
+        config_path=write_sim_config(env), as_of=as_of,
+        now=datetime(2026, 12, 4, 18, 0, tzinfo=CST), **kwargs,
+    )
+
+
+def summary_section(summary: str, heading: str, next_heading: str = "") -> list[str]:
+    part = summary.split(heading)[1]
+    if next_heading:
+        part = part.split(next_heading)[0]
+    return part.splitlines()
+
+
+def summary_row_cells(summary: str, heading: str, row_prefix: str, next_heading: str = "") -> list[str]:
+    """row_prefix 如 "| 512880.SH | B1 海龟"。"""
+    line = next(
+        line for line in summary_section(summary, heading, next_heading)
+        if line.startswith(row_prefix)
+    )
+    return [cell.strip() for cell in line.split("|")[1:-1]]
 
 
 def test_summary_latest_two_tables_and_denominator_via_cli(sim_env):
@@ -248,3 +279,176 @@ def test_summary_marks_incomplete_and_keeps_nav_note_text(sim_env):
     assert "总账不完整" in summary and ACTIVE_B in summary
     daily = (sim_env["output"] / "summary_daily.csv").read_text(encoding="utf-8")
     assert "无在跟资金" not in daily  # 有在跟资金时不得误报
+
+
+# ---------------------------------------------------------------- 返工修复回归
+
+def test_max_drawdown_amount_uses_actual_nav_history():
+    """回撤金额取 min(equity - peak_equity)，不随当前 peak 放大历史回撤。"""
+    ledger = make_ledger(
+        "512880.SH",
+        [
+            {"date": "2026-12-01", "account": "C", "equity": 90000.0},
+            {"date": "2026-12-02", "account": "C", "equity": 105000.0},
+        ],
+    )
+    assert _max_drawdown_amount(ledger, "C") == pytest.approx(-10000.0)
+    # 权益创新高后（peak_equity=105000、max_drawdown=0）历史回撤金额仍为 -10000。
+    assert float(ledger.state["accounts"]["C"]["max_drawdown"]) == 0.0
+
+
+def test_archived_ledgers_sequence_order_not_lexicographic(tmp_path):
+    """归档序号达两位数时按数值排序；同起算日多轮重叠取最近归档轮，不倒改历史。"""
+    from src.portfolio_summary import load_archived_ledgers
+    from src.reporter import NAV_CSV_COLUMNS, TRADES_CSV_COLUMNS, render_csv
+
+    archive = tmp_path / "archive"
+    ticker_dir = archive / "rounds" / "512880.SH"
+    config = {"archive_dir": str(archive)}
+    watchlist = {"symbols": {}}
+
+    def make_round(name: str, equity: float) -> None:
+        round_dir = ticker_dir / name
+        round_dir.mkdir(parents=True)
+        state = {
+            "symbol": "512880.SH", "start_date": "2026-12-02",
+            "initial_capital": equity, "last_processed_date": "2026-12-02",
+        }
+        (round_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        nav_row = {
+            "date": "2026-12-02", "account": "C", "nav": 1.0, "cash": equity,
+            "market_value": 0.0, "equity": equity, "daily_return": 0.0,
+            "cum_return": 0.0, "peak_equity": equity, "drawdown": 0.0,
+            "max_drawdown": 0.0, "dividend_cash": 0.0, "trades_today": 0,
+        }
+        (round_dir / "nav_daily.csv").write_text(
+            render_csv(NAV_CSV_COLUMNS, [nav_row], key=lambda r: (r["date"], r["account"])),
+            encoding="utf-8",
+        )
+        (round_dir / "trades.csv").write_text(
+            render_csv(TRADES_CSV_COLUMNS, [], key=lambda r: 0), encoding="utf-8",
+        )
+
+    for name, equity in (
+        ("2026-12-02_2026-12-02", 100000.0),
+        ("2026-12-02_2026-12-02-2", 100000.0),
+        ("2026-12-02_2026-12-02-9", 130000.0),
+        ("2026-12-02_2026-12-02-10", 120000.0),
+    ):
+        make_round(name, equity)
+
+    ledgers = load_archived_ledgers(config, watchlist)
+    # 数值序 base(1) < -2 < -9 < -10：最近归档的 -10（12 万轮）排在最后。
+    assert [ledger.initial_capital for ledger in ledgers] == [
+        100000.0, 100000.0, 130000.0, 120000.0,
+    ]
+    rows = {row["date"]: row for row in compute_portfolio_series(ledgers)["C"]}
+    assert rows["2026-12-02"]["begin_assets"] == pytest.approx(120000.0), (
+        "同起算日多轮重叠时取最近归档轮，不得误取旧轮倒改历史"
+    )
+
+
+def test_summary_close_confirmed_turtle_reference(sim_env):
+    """正常交易日收盘后按当日收盘行情给出海龟次日参考信号，不再永远显示无。"""
+    cli_run(sim_env, as_of=DAYS[2])
+    summary = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    b1_cells = summary_row_cells(summary, "## 持仓与明日参考触发价表", f"| {ACTIVE_A} | B1 海龟")
+    # B1 首日开盘买入后持仓；收盘价 1.0 触及 20 日低 → 收盘确认次日开盘卖参考。
+    assert "20日低收盘确认，明日开盘卖" in b1_cells[5]
+    assert b1_cells[6] != "—", "参考股数按可卖量整手估算"
+    assert "持仓中，等待20日低收盘确认" not in b1_cells[7]
+
+
+def test_summary_a_range_grid_uses_grid_reference(sim_env):
+    """A 账户 RANGE_GRID 给出网格参考价（与 B2 同口径），不再误报现金持有。"""
+    write_json(
+        sim_env["root"] / "upstream" / "regime_history.json",
+        {
+            "schema_version": "3.0.0",
+            "records_by_symbol": {
+                ACTIVE_A: [{"date": DAYS[0], "state": "RANGE_GRID", "reason": "锚点初始化"}],
+                ACTIVE_B: [{"date": DAYS[0], "state": "TRAP_OFF", "reason": "锚点初始化"}],
+            },
+        },
+    )
+    cli_run(sim_env, as_of=DAYS[2])
+    summary = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    a_cells = summary_row_cells(summary, "## 持仓与明日参考触发价表", f"| {ACTIVE_A} | A 路由")
+    b2_cells = summary_row_cells(summary, "## 持仓与明日参考触发价表", f"| {ACTIVE_A} | B2 网格")
+    assert "路由 RANGE_GRID（现金持有）" not in a_cells[7]
+    assert "买" in a_cells[5], "A 账户按网格挂单给出参考触发价"
+    assert a_cells[5] == b2_cells[5], "A 网格参考口径与 B2 相同"
+    assert a_cells[6] == b2_cells[6]
+
+
+def test_summary_lagged_totals_use_actual_date(sim_env):
+    """全部标的行情滞后时，总资产/市值按实际记账日输出，不出现矛盾的 0.00。"""
+    (sim_env["tdx"] / ACTIVE_A / "20261204_150000.csv").write_text(
+        bar_rows(FULL_DATES[:-2]), encoding="utf-8"
+    )
+    outcome = cli_run(sim_env, as_of=DAYS[3])
+    assert outcome["incomplete"] == [ACTIVE_A, ACTIVE_B]
+    summary = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    assert "总账不完整" in summary
+    assert "按实际记账日 2026-12-02" in summary
+    c_cells = summary_row_cells(summary, "## 组合汇总", "| C |", "## 单标的策略战绩表")
+    expected = math.fsum(
+        float(row["equity"])
+        for ticker in (ACTIVE_A, ACTIVE_B)
+        for row in read_csv_rows(
+            sim_env["output"] / ticker / "nav_daily.csv", NAV_CSV_COLUMNS
+        )
+        if row["account"] == "C" and row["date"] == "2026-12-02"
+    )
+    assert c_cells[2] == f"{expected:,.2f}", "总资产与日盈亏/净值为同一实际日期口径"
+    assert c_cells[2] != "0.00"
+
+
+def test_summary_exit_and_capital_change_keep_history(sim_env):
+    """退出/改本金归档后，历史日行保持原样，不被倒改。"""
+    cli_run(sim_env, as_of=DAYS[2])
+    daily_path = sim_env["output"] / "summary_daily.csv"
+    rows_1202 = [
+        line for line in daily_path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("2026-12-02,")
+    ]
+    assert rows_1202
+
+    # 退出 ACTIVE_B（watch）后推进一日。
+    write_watchlist(sim_env, {ACTIVE_A: "active", ACTIVE_B: "watch"})
+    cli_run(sim_env, as_of=DAYS[3])
+    after_exit = daily_path.read_text(encoding="utf-8").splitlines()
+    for row in rows_1202:
+        assert row in after_exit, "退出归档后 T-1 历史日行保持原样"
+    assert any(line.startswith("2026-12-03,") for line in after_exit)
+
+    # 改 ACTIVE_A 本金后同日重跑。
+    config_path = sim_env["configs"] / f"{ACTIVE_A}.json"
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload["initial_capital"] = 50000.0
+    config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    cli_run(sim_env, as_of=DAYS[3])
+    after_change = daily_path.read_text(encoding="utf-8").splitlines()
+    for row in rows_1202:
+        assert row in after_change, "改本金归档后历史日行保持原样"
+    assert any(line.startswith("2026-12-03,") for line in after_change)
+
+
+def test_summary_all_exited_keeps_history_and_previous_nav(sim_env):
+    """全部标的退出：summary_daily.csv 历史保留，净值保持前日值并如实说明。"""
+    cli_run(sim_env, as_of=DAYS[2])
+    daily_path = sim_env["output"] / "summary_daily.csv"
+    before = daily_path.read_text(encoding="utf-8")
+    write_watchlist(sim_env, {ACTIVE_A: "watch", ACTIVE_B: "watch"})
+    outcome = cli_run(sim_env, as_of=DAYS[3])
+    assert outcome["results"] == []
+    assert daily_path.read_text(encoding="utf-8") == before, "全退出后不得覆写为空表"
+    summary = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    assert "保持前日净值" in summary
+    last_c_nav = [
+        row for row in read_csv_rows(daily_path, SUMMARY_DAILY_COLUMNS)
+        if row["account"] == "C"
+    ][-1]["nav"]
+    c_cells = summary_row_cells(summary, "## 组合汇总", "| C |", "## 单标的策略战绩表")
+    assert c_cells[2] == "0.00" and c_cells[1] == "0", "无在跟资金时在跟数量为 0"
+    assert c_cells[9] == f"{float(last_c_nav):.6f}", "净值保持前日值，不重置为 1"

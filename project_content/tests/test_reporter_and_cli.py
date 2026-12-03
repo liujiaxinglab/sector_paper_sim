@@ -217,6 +217,44 @@ def test_cli_1530_gate_blocks_today_before_1530(sim_env, monkeypatch):
     assert outcome["target"] == DAYS[3]
 
 
+def test_as_of_today_respects_1530_gate_and_history_dates_unaffected(sim_env):
+    # "今天" = 2026-12-03：--as-of 指到今天，15:30 前同样不推进到今天。
+    early = datetime(2026, 12, 3, 14, 0, tzinfo=CST)
+    outcome = run_daily_sim(
+        config_path=write_sim_config(sim_env), as_of=DAYS[3], now=early,
+    )
+    assert outcome["target"] == DAYS[2], "--as-of 与正常模式同受 15:30 门禁约束"
+    late = datetime(2026, 12, 3, 15, 31, tzinfo=CST)
+    outcome = run_daily_sim(
+        config_path=write_sim_config(sim_env), as_of=DAYS[3], now=late,
+    )
+    assert outcome["target"] == DAYS[3]
+    # 历史日期不受影响。
+    outcome = run_daily_sim(
+        config_path=write_sim_config(sim_env), as_of=DAYS[1], now=early,
+    )
+    assert outcome["target"] == DAYS[1]
+
+
+def test_lagged_resume_reports_incomplete_not_skipped(sim_env):
+    """检查点已达行情截止但未达目标日时归为未完成，不再误报 SKIPPED。"""
+    run(sim_env, as_of=DAYS[2])
+    outcome = run(sim_env, as_of=DAYS[3])
+    statuses = {r["ticker"]: r["status"] for r in outcome["results"]}
+    assert statuses[ACTIVE_A] == "OK"
+    result_b = next(r for r in outcome["results"] if r["ticker"] == ACTIVE_B)
+    assert result_b["status"] == "OK", "数据滞后不再误报 SKIPPED"
+    assert result_b["complete"] is False
+    assert "停止" in result_b["lag_note"]
+    assert outcome["incomplete"] == [ACTIVE_B], "滞后标的计入未完成，与 summary 口径一致"
+    summary = (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+    assert "总账不完整" in summary and ACTIVE_B in summary
+    # 同日重跑：已完成的仍为 SKIPPED，滞后的仍如实汇报。
+    outcome = run(sim_env, as_of=DAYS[3])
+    statuses = {r["ticker"]: r["status"] for r in outcome["results"]}
+    assert statuses == {ACTIVE_A: "SKIPPED", ACTIVE_B: "OK"}
+
+
 def test_cli_exit_archives_round_and_restore_starts_new_round(sim_env):
     run(sim_env, as_of=DAYS[2])
     write_watchlist(sim_env, {ACTIVE_A: "active", ACTIVE_B: "watch"})

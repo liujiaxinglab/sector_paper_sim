@@ -12,12 +12,16 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from src.data_loader import (
+    build_forward_adjusted_daily,
+    load_market_bundle,
     load_regime_history,
     load_trade_calendar,
     regime_streak_days,
@@ -30,7 +34,13 @@ from src.reporter import (
     read_csv_rows,
     render_csv,
 )
-from src.strategies import max_affordable_shares
+from src.strategies import (
+    TurtleConfig,
+    TurtleSignal,
+    compute_symbol_indicators,
+    evaluate_turtle_signal,
+    max_affordable_shares,
+)
 
 STRATEGY_ACCOUNTS = ("A", "B1", "B2", "C", "D")
 PERFORMANCE_ACCOUNTS = ("A", "B1", "B2", "C")
@@ -85,30 +95,79 @@ def load_symbol_ledgers(
     return ledgers
 
 
-def _account_dates(ledgers: list[SymbolLedger], account: str) -> dict[str, dict[str, dict[str, str]]]:
-    """nav rows indexed [date][ticker] for one account across current-round ledgers."""
-    index: dict[str, dict[str, dict[str, str]]] = {}
+def load_archived_ledgers(
+    config: Mapping[str, Any], watchlist: Mapping[str, Any],
+) -> list[SymbolLedger]:
+    """已归档轮次（退出/改本金/残缺轮）账本，用于组合总账保留历史日、不倒改历史。
+
+    同一标的各轮按归档序号数值升序排列（目录后缀 -N 为归档顺序），保证
+    同一起算日的多轮重叠时取最近归档的一轮（与 summary_daily.csv 已有口径一致）。
+    """
+    rounds_dir = Path(config["archive_dir"]) / "rounds"
+    ledgers: list[SymbolLedger] = []
+    if not rounds_dir.is_dir():
+        return ledgers
+    for ticker_dir in sorted(p for p in rounds_dir.iterdir() if p.is_dir()):
+        rounds: list[tuple[int, str, Path]] = []
+        for round_dir in ticker_dir.iterdir():
+            if not round_dir.is_dir() or not (round_dir / "state.json").is_file():
+                continue
+            match = re.search(r"-(\d+)$", round_dir.name)
+            rounds.append((int(match.group(1)) if match else 1, round_dir.name, round_dir))
+        for _seq, _name, round_dir in sorted(rounds):
+            ticker = ticker_dir.name
+            info = watchlist["symbols"].get(ticker, {})
+            ledgers.append(
+                SymbolLedger(
+                    ticker=ticker,
+                    name=str(info.get("name") or ""),
+                    trade_ticker=info.get("trade_ticker"),
+                    state=load_state_json(round_dir / "state.json"),
+                    nav_rows=read_csv_rows(round_dir / "nav_daily.csv", NAV_CSV_COLUMNS),
+                    trades=read_csv_rows(round_dir / "trades.csv", TRADES_CSV_COLUMNS),
+                )
+            )
+    return ledgers
+
+
+def _index_account_rows(
+    ledgers: list[SymbolLedger], account: str,
+) -> dict[str, dict[str, tuple[SymbolLedger, dict[str, str]]]]:
+    """nav rows indexed [date][ticker] -> (ledger, row)。
+
+    同一标的同一日期出现多轮（如退出后恢复另起一轮）时，保留起算日更晚的轮次行；
+    起算日并列时保留列表顺序更靠后的（当前轮在归档轮之后）。
+    """
+    index: dict[str, dict[str, tuple[SymbolLedger, dict[str, str]]]] = {}
     for ledger in ledgers:
+        start = str(ledger.state.get("start_date") or "")
         for row in ledger.nav_rows:
-            if row["account"] == account:
-                index.setdefault(row["date"], {})[ledger.ticker] = row
+            if row["account"] != account:
+                continue
+            bucket = index.setdefault(row["date"], {})
+            current = bucket.get(ledger.ticker)
+            if current is None or start >= str(current[0].state.get("start_date") or ""):
+                bucket[ledger.ticker] = (ledger, row)
     return index
 
 
 def compute_portfolio_series(
     ledgers: list[SymbolLedger],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Portfolio daily ledger per account: begin assets, P&L, chained nav, max drawdown."""
+    """Portfolio daily ledger per account: begin assets, P&L, chained nav, max drawdown.
+
+    ledgers 为当前轮与已归档轮的全部账本：已退出/改本金标的的历史日仍按其归档轮
+    数据计入组合历史；轮次切换（另起一轮）时该标的期初重新取新轮投入本金。
+    """
     series: dict[str, list[dict[str, Any]]] = {}
     for account in ACCOUNT_IDS:
-        rows_by_date = _account_dates(ledgers, account)
+        rows_by_date = _index_account_rows(ledgers, account)
         all_dates = sorted(rows_by_date)
         nav = 1.0
         peak_nav = 1.0
         max_drawdown = 0.0
         cum_pnl = 0.0
-        prev_equity: dict[str, float] = {}
-        capital_by_symbol = {ledger.ticker: ledger.initial_capital for ledger in ledgers}
+        prev_equity: dict[str, tuple[SymbolLedger, float]] = {}
         account_rows: list[dict[str, Any]] = []
         for trade_date in all_dates:
             begin_sum = 0.0
@@ -116,13 +175,17 @@ def compute_portfolio_series(
             tracked = 0
             day_rows = rows_by_date[trade_date]
             for ticker in sorted(day_rows):
-                row = day_rows[ticker]
+                ledger, row = day_rows[ticker]
                 equity = float(row["equity"])
-                previous = prev_equity.get(ticker)
-                begin = previous if previous is not None else capital_by_symbol[ticker]
+                saved = prev_equity.get(ticker)
+                if saved is not None and saved[0] is ledger:
+                    begin = saved[1]
+                else:
+                    # 新轮首日记账：期初为该轮投入本金（退出/改本金不是亏盈）。
+                    begin = ledger.initial_capital
                 begin_sum += begin
                 pnl_sum += equity - begin
-                prev_equity[ticker] = equity
+                prev_equity[ticker] = (ledger, equity)
                 tracked += 1
             # 退出（当日无行的旧在跟标的）按最后记账资产移出组合，不算盈亏：
             for ticker in list(prev_equity):
@@ -179,22 +242,79 @@ def _drawdown_cell(amount: float, pct: float) -> str:
     return f"{amount:,.2f} ({pct:.2%})"
 
 
+def _max_drawdown_amount(ledger: SymbolLedger, account: str) -> float:
+    """按轮内 nav 实际历史计算最大回撤金额 min(equity - peak_equity)。
+
+    不用 max_drawdown 比例乘当前 peak_equity：权益创新高后会放大历史回撤金额。
+    """
+    return min(
+        (
+            float(row["equity"]) - float(row["peak_equity"])
+            for row in ledger.nav_rows if row["account"] == account
+        ),
+        default=0.0,
+    )
+
+
+def _closing_turtle_signal(
+    bundle: Any, ticker: str, last_date: str | None, held_shares: int,
+) -> Any:
+    """基于截至最后记账日收盘的复权行情计算次日开盘执行的海龟参考信号。
+
+    与引擎次日开盘的 evaluate_turtle_signal 同口径：55/20 收盘确认；
+    次日 T+1 解除限制，全部持仓可卖。数据不可得时返回 None。
+    """
+    if bundle is None or not last_date:
+        return None
+    try:
+        bars = bundle.bars[ticker]
+        dates = bars["date"].tolist()
+        end = bisect_right(dates, last_date)
+        if end == 0:
+            return None
+        turtle_config = TurtleConfig.from_mapping(bundle.config["strategies"]["turtle"])
+        atr_window = int(bundle.config["strategies"]["grid"]["atr_window"])
+        window = max(
+            turtle_config.entry_lookback, turtle_config.exit_lookback, atr_window
+        ) + 1
+        history = bars.iloc[max(0, end - window):end]
+        adjusted = build_forward_adjusted_daily(
+            history,
+            split_events=bundle.splits[ticker],
+            dividend_events=bundle.dividends[ticker],
+            cutoff_date=last_date,
+        )
+        indicators = compute_symbol_indicators(adjusted, turtle_config, atr_window)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    return evaluate_turtle_signal(indicators, held_shares, held_shares)
+
+
 def _turtle_reference(
     ledger: SymbolLedger, account: str, fees: tuple[float, float, float], lot_size: int,
+    bundle: Any = None,
 ) -> tuple[str, str, str]:
-    """Return (参考触发价, 参考股数, 说明) for a turtle-style account."""
+    """Return (参考触发价, 参考股数, 说明) for a turtle-style account.
+
+    停牌日引擎写入的 pending_turtle 优先；正常交易日收盘后基于截至最后记账日
+    收盘的行情计算 55/20 收盘确认参考信号（次日开盘执行口径）。
+    """
     state = ledger.state["accounts"].get(account, {})
     symbol_states = state.get("symbol_states") or {}
     strategy = symbol_states.get(ledger.ticker) or {}
     intent = strategy.get("pending_turtle")
+    if intent is not None and not hasattr(intent, "side"):
+        intent = TurtleSignal(side=intent["side"], trigger_price=float(intent["trigger_price"]))
     position = (state.get("positions") or {}).get(ledger.ticker) or {}
     shares = int(position.get("shares") or 0)
     equity = float(state.get("equity") or 0.0)
     cash = float(state.get("cash") or 0.0)
     commission_rate, min_commission, stamp_duty_rate = fees
+    if intent is None:
+        intent = _closing_turtle_signal(bundle, ledger.ticker, ledger.last_processed_date, shares)
     if intent is not None:
-        trigger = float(intent["trigger_price"])
-        if intent["side"] == "BUY":
+        trigger = float(intent.trigger_price)
+        if intent.side == "BUY":
             budget = min(equity, cash)
             estimated = max_affordable_shares(
                 budget, trigger, lot_size, commission_rate, min_commission, stamp_duty_rate
@@ -216,9 +336,9 @@ def _turtle_reference(
 
 
 def _grid_reference(
-    ledger: SymbolLedger, fees: tuple[float, float, float], lot_size: int,
+    ledger: SymbolLedger, account: str, fees: tuple[float, float, float], lot_size: int,
 ) -> tuple[str, str, str]:
-    state = ledger.state["accounts"].get("B2", {})
+    state = ledger.state["accounts"].get(account, {})
     symbol_states = state.get("symbol_states") or {}
     strategy = symbol_states.get(ledger.ticker) or {}
     grid = strategy.get("grid")
@@ -263,6 +383,7 @@ def build_holdings_table(
     *,
     fees: tuple[float, float, float],
     lot_size: int,
+    config: Mapping[str, Any] | None = None,
 ) -> list[str]:
     lines = [
         "", "## 持仓与明日参考触发价表", "",
@@ -271,8 +392,21 @@ def build_holdings_table(
         "| 标的 | 策略 | 持股数 | 成本 | 最新价 | 明日参考触发价 | 参考股数 | 说明 |",
         "| --- | --- | ---: | ---: | ---: | --- | ---: | --- |",
     ]
-    for ledger in ledgers:
+    bundles: dict[str, Any] = {}
+
+    def bundle_for(ticker: str) -> Any:
+        if ticker not in bundles:
+            try:
+                bundles[ticker] = load_market_bundle(config, ticker) if config else None
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                bundles[ticker] = None
+        return bundles[ticker]
+
+    def lag_suffix(ledger: SymbolLedger) -> str:
         last_date = ledger.last_processed_date
+        return f"（数据截至 {last_date}）" if last_date != target else ""
+
+    for ledger in ledgers:
         closes = ledger.state.get("last_known_closes") or {}
         ticker = ledger.ticker
         close = closes.get(ticker)
@@ -286,21 +420,30 @@ def build_holdings_table(
                 state = (account_state.get("symbol_states") or {}).get(ticker) or {}
                 regime = state.get("active_regime") or "—"
                 if regime == "TREND_UP":
-                    trigger, estimated, note = _turtle_reference(ledger, "A", fees, lot_size)
+                    trigger, estimated, note = _turtle_reference(
+                        ledger, "A", fees, lot_size, bundle_for(ticker)
+                    )
+                elif regime == "RANGE_GRID":
+                    trigger, estimated, note = _grid_reference(ledger, "A", fees, lot_size)
                 else:
                     trigger, estimated, note = "无", "—", f"路由 {regime}（现金持有）"
+                note += lag_suffix(ledger)
                 lines.append(
                     f"| {ticker} | A 路由 | {shares:,} | {avg_cost:.4f} | {close_text} | "
                     f"{trigger} | {estimated} | {note} |"
                 )
             elif account == "B1":
-                trigger, estimated, note = _turtle_reference(ledger, "B1", fees, lot_size)
+                trigger, estimated, note = _turtle_reference(
+                    ledger, "B1", fees, lot_size, bundle_for(ticker)
+                )
+                note += lag_suffix(ledger)
                 lines.append(
                     f"| {ticker} | B1 海龟 | {shares:,} | {avg_cost:.4f} | {close_text} | "
                     f"{trigger} | {estimated} | {note} |"
                 )
             elif account == "B2":
-                trigger, estimated, note = _grid_reference(ledger, fees, lot_size)
+                trigger, estimated, note = _grid_reference(ledger, "B2", fees, lot_size)
+                note += lag_suffix(ledger)
                 lines.append(
                     f"| {ticker} | B2 网格 | {shares:,} | {avg_cost:.4f} | {close_text} | "
                     f"{trigger} | {estimated} | {note} |"
@@ -362,8 +505,7 @@ def build_performance_table(
             cum_return = float(account_state.get("nav") or 1.0) - 1.0
             pnl_cells.append(_fmt_amount_pct(pnl, cum_return))
             max_dd = float(account_state.get("max_drawdown") or 0.0)
-            peak = float(account_state.get("peak_equity") or capital)
-            dd_cells.append(_drawdown_cell(max_dd * peak, max_dd))
+            dd_cells.append(_drawdown_cell(_max_drawdown_amount(ledger, account), max_dd))
         trades = [t for t in ledger.trades]
         today_trades = [t for t in trades if t["date"] == target]
         total_fees = math.fsum(
@@ -386,6 +528,8 @@ def build_and_save_summary(
     now: Any = None,
 ) -> dict[str, Any]:
     ledgers = load_symbol_ledgers(config, watchlist)
+    archived_ledgers = load_archived_ledgers(config, watchlist)
+    all_ledgers = [*archived_ledgers, *ledgers]
     output_dir = Path(config["output_dir"])
     fees = (
         float(config["account_defaults"]["commission_rate"]),
@@ -394,11 +538,14 @@ def build_and_save_summary(
     )
     lot_size = int(config["account_defaults"]["lot_size"])
 
-    series = compute_portfolio_series(ledgers)
+    series = compute_portfolio_series(all_ledgers)
     daily_rows = [row for account in ACCOUNT_IDS for row in series[account]]
-    (output_dir / "summary_daily.csv").write_text(
+    # 合并既有 summary_daily.csv：历史日期行保持原样，不因退出/改本金归档被倒改。
+    summary_csv_path = output_dir / "summary_daily.csv"
+    previous_summary_rows = read_csv_rows(summary_csv_path, SUMMARY_DAILY_COLUMNS)
+    summary_csv_path.write_text(
         render_csv(
-            SUMMARY_DAILY_COLUMNS, daily_rows,
+            SUMMARY_DAILY_COLUMNS, daily_rows, previous_rows=previous_summary_rows,
             key=lambda row: (row["date"], row["account"]),
         ),
         encoding="utf-8", newline="",
@@ -406,6 +553,12 @@ def build_and_save_summary(
 
     last_rows = {
         account: series[account][-1] for account in ACCOUNT_IDS if series[account]
+    }
+    previous_last: dict[str, dict[str, str]] = {}
+    for row in previous_summary_rows:
+        previous_last[row["account"]] = row
+    indexed_rows = {
+        account: _index_account_rows(all_ledgers, account) for account in ACCOUNT_IDS
     }
     buy_stats = _buy_stats(ledgers, target)
 
@@ -445,25 +598,49 @@ def build_and_save_summary(
         "日盈亏(金额/%) | 累计盈亏(金额/%) | 净值 | 最大回撤 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
+    extra_notes: list[str] = []
     for account in ACCOUNT_IDS:
         row = last_rows.get(account)
         if row is None:
+            prev = previous_last.get(account)
+            if prev is not None:
+                # 全部标的退出且无归档行可算：保留历史，净值保持前值。
+                lines.append(
+                    f"| {account} | 0 | 0.00 | 0.00 | — | 0 | 0.00 | "
+                    f"+0.00 (+0.00%) | {float(prev['cum_pnl_amount']):+,.2f} "
+                    f"({float(prev['cum_return']):+.2%}) | {float(prev['nav']):.6f} | "
+                    f"{float(prev['max_drawdown']):.2%} |"
+                )
+                extra_notes.append(
+                    f"- 备注：账户 {account} 当前无在跟资金，总账保持前日净值 "
+                    f"{float(prev['nav']):.6f}（数据截至 {prev['date']}）"
+                )
+            else:
+                lines.append(
+                    f"| {account} | 0 | 0.00 | 0.00 | — | 0 | 0.00 | "
+                    "+0.00 (+0.00%) | +0.00 (+0.00%) | 1.000000 | — |"
+                )
+            continue
+        actual_date = row["date"]
+        if actual_date != target and not ledgers:
+            # 全部标的已退出：无在跟资金，保持前日净值并如实说明。
             lines.append(
                 f"| {account} | 0 | 0.00 | 0.00 | — | 0 | 0.00 | "
-                "+0.00 (+0.00%) | +0.00 (+0.00%) | 1.000000 | — |"
+                f"+0.00 (+0.00%) | {float(row['cum_pnl_amount']):+,.2f} "
+                f"({float(row['cum_return']):+.2%}) | {float(row['nav']):.6f} | "
+                f"{float(row['max_drawdown']):.2%} |"
+            )
+            extra_notes.append(
+                f"- 备注：账户 {account} 当前无在跟资金，总账保持前日净值 "
+                f"{float(row['nav']):.6f}（数据截至 {actual_date}）"
             )
             continue
-        # 总资产/持仓市值取目标日各标的快照之和；仅统计当日仍在跟的标的。
+        # 总资产/持仓市值/仓位与日盈亏、净值取同一实际记账日期的数据，滞后时不输出矛盾的 0.00。
         asset_total = 0.0
         market_total = 0.0
-        for ledger in ledgers:
-            rows = [
-                r for r in ledger.nav_rows
-                if r["account"] == account and r["date"] == target
-            ]
-            if rows:
-                asset_total += float(rows[0]["equity"])
-                market_total += float(rows[0]["market_value"])
+        for _ledger, nav_row in indexed_rows[account].get(actual_date, {}).values():
+            asset_total += float(nav_row["equity"])
+            market_total += float(nav_row["market_value"])
         weight = market_total / asset_total if asset_total else 0.0
         daily_pnl = float(row["pnl_amount"])
         daily_return = float(row["daily_return"])
@@ -478,17 +655,25 @@ def build_and_save_summary(
             f"{_fmt_amount_pct(daily_pnl, daily_return)} | "
             f"{_fmt_amount_pct(cum_pnl, cum_return)} | {nav:.6f} | {max_dd:.2%} |"
         )
+        if actual_date != target:
+            extra_notes.append(
+                f"- 备注：账户 {account} 数据滞后，总资产/持仓市值/仓位按实际记账日 "
+                f"{actual_date} 口径（目标交易日 {target}）"
+            )
     lines.extend(
         f"- 备注：账户 {account} 当日无在跟资金，保持前日净值"
         for account, row in last_rows.items() if row["note"]
     )
+    lines.extend(extra_notes)
 
     history = load_regime_history(config["upstream_paths"]["regime_history_file"])
     trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
     lines.extend(build_performance_table(
         ledgers, target, history=history, trading_dates=trading_dates,
     ))
-    lines.extend(build_holdings_table(ledgers, target, fees=fees, lot_size=lot_size))
+    lines.extend(build_holdings_table(
+        ledgers, target, fees=fees, lot_size=lot_size, config=config,
+    ))
     lines.append("")
 
     (output_dir / "summary_latest.md").write_text(
