@@ -2,7 +2,7 @@
 
 ## 1. 项目定位
 
-`sector_paper_sim` 是承接上游 `sector_radar` 四态定档与 `QRI` / `QuantData` 权威数据底座的**交易日日频步进确定性模拟撮合与五账户基准对照引擎**。本项目面向「`159330.SZ`（沪深300ETF 基准）+ 6 只行业 ETF（`159622.SZ`、`510720.SH`、`512400.SH`、`512480.SH`、`512880.SH`、`515790.SH`）」，以可完全重放的日频确定性状态机并行追踪五组虚拟账户（`Account A` 四态路由实验盘、`Account B1` 纯机械海龟、`Account B2` 纯机械日频网格、`Account C` 行业等权持有、`Account D` 沪深300持有），在 12–18 个月实证运行期内持续检验信息路由相对纯机械规则与宽基基准的真实增量。
+`sector_paper_sim` 是承接上游 `sector_radar` 四态定档与 `QRI` / `QuantData` 权威数据底座的**交易日日频步进确定性模拟撮合与单标五账户对照 + 组合总账引擎**（V4）。面向 watchlist 动态标的池：基准 `159330.SZ`（沪深300ETF）+ 九只 active 行业/主题 ETF（512880、512480、512400、159622、515790、510720、518600、513400、159915）。每标的独立记账五个虚拟账户（`A` 路由实验盘、`B1` 纯机械海龟、`B2` 纯机械网格、`C` 死拿持有、`D` 同本金同起点沪深300对照），启停唯一依据 watchlist `status`；退出/恢复/改本金按轮归档，组合层自动汇总 `summary_daily.csv` 与 `summary_latest.md`。
 
 ## 2. 多仓库协同边界
 
@@ -29,4 +29,9 @@
 - 规则与技能索引：[rules_map.md](project_management/common/rules_map.md) ｜ [skills_map.md](project_management/common/skills_map.md) ｜ [本地量化Python执行环境约定.md](project_management/common/本地量化Python执行环境约定.md)
 - 撮合与切换确定性规则：[project_content/docs/01_撮合与切换确定性规则.md](project_content/docs/01_撮合与切换确定性规则.md)
 - 实验复现与真实事件抽核：[project_content/docs/03_实验复现与真实事件抽核.md](project_content/docs/03_实验复现与真实事件抽核.md)
-- 唯一模拟参数配置：[project_content/config/sim_config.json](project_content/config/sim_config.json)
+- 唯一模拟参数配置：[project_content/config/sim_config.json](project_content/config/sim_config.json)（V4 运行目录 configs_dir/output_dir/archive_dir，默认仓根 configs/、output/、archive/）
+
+## 日常运行入口
+
+- [sector_paper_sim 日常运行提示词](project_content/docs/04_日常运行提示词.md)：在 Radar 和 QuantData 上游就绪后，执行统一入口 `project_content/src/run_daily_sim.py`（循环 active 标的独立记账 + 组合总账）。
+- 三项目统一串行入口见 `quant_info_hub/docs/三个项目串行运行提示词.md`。

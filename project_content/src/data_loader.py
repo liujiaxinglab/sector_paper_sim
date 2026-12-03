@@ -1,21 +1,23 @@
-"""Read-only upstream data loading and trading calendar alignment for sector_paper_sim.
+"""Read-only upstream data loading and trading calendar alignment for sector_paper_sim (V4).
 
-All functions in this module strictly perform read-only access against local
-config and upstream QuantData / sector_radar artifacts without mutating any
-upstream files or falling back to network sources.
+All upstream access in this module is strictly read-only: QuantData artifacts and
+sector_radar files are never mutated here. Runtime directories (configs_dir /
+output_dir / archive_dir) are resolved from sim_config but only ever read.
+
+V4 单标模拟口径：watchlist.json 是唯一启停依据（status），路由消费 sector_radar
+schema 3.0.0 单一路由台账（records_by_symbol {date,state,reason}，无记录默认
+TRANSITION）。缺行情不以旧价格推进（由调用方按标的行情截止日截断）。
 """
 
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
-import hashlib
+from datetime import date
 import json
 import math
 from pathlib import Path
 import re
-import subprocess
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -27,18 +29,13 @@ DEFAULT_SIM_CONFIG_PATH = REPO_ROOT / "project_content" / "config" / "sim_config
 TDX_BATCH_CSV_PATTERN = re.compile(r"^\d{8}_\d{6}\.csv$")
 TRADE_CALENDAR_CSV_PATTERN = re.compile(r"^\d{8}_\d{6}\.csv$")
 ISO_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-ISO_DATETIME_TZ_PATTERN = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[T ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|([+-])([01]\d|2[0-3]):([0-5]\d))$"
-)
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 CORPORATE_ACTIONS_SCHEMA_VERSION = "2.0.0"
-REGIME_HISTORY_SCHEMA_VERSION = "2.0.0"
-REGIME_RECORD_TYPES: frozenset[str] = frozenset({"LIVE", "BACKFILL"})
-CHINA_TZ = timezone(timedelta(hours=8))
-MARKET_OPEN_TIME = time(9, 30, 0)
+REGIME_HISTORY_SCHEMA_VERSION = "3.0.0"
 ROUTABLE_REGIMES: frozenset[str] = frozenset(
     {"TREND_UP", "RANGE_GRID", "TRANSITION", "TRAP_OFF", "UNRATED"}
 )
+WATCHLIST_STATUSES: frozenset[str] = frozenset({"active", "watch", "archived"})
 
 TDX_REQUIRED_COLUMNS: tuple[str, ...] = (
     "date",
@@ -58,767 +55,6 @@ TDX_NUMERIC_COLUMNS: tuple[str, ...] = (
     "amount",
     "volume",
 )
-
-ALLOWED_REGIMES: frozenset[str] = frozenset(
-    {
-        "BENCHMARK",
-        "TREND_UP",
-        "RANGE_GRID",
-        "TRANSITION",
-        "TRAP_OFF",
-        "UNRATED",
-    }
-)
-
-
-def _parse_tz_aware_iso_datetime(raw_value: Any, label: str) -> datetime:
-    if not isinstance(raw_value, str) or not raw_value.strip():
-        raise ValueError(f"{label} must be a timezone-aware ISO 8601 timestamp, got {raw_value!r}")
-    text = raw_value.strip()
-    match = ISO_DATETIME_TZ_PATTERN.fullmatch(text)
-    if match is None:
-        raise ValueError(
-            f"{label} must be a valid timezone-aware ISO 8601 timestamp, got {raw_value!r}"
-        )
-    if match.group(1) == "-" and match.group(2) == "00" and match.group(3) == "00":
-        raise ValueError(
-            f"{label} must not use invalid '-00:00' timezone offset, got {raw_value!r}"
-        )
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise ValueError(f"{label} is not a valid ISO 8601 timestamp: {raw_value!r}") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"{label} must include timezone offset: {raw_value!r}")
-    return parsed.astimezone(CHINA_TZ)
-
-
-def _validate_live_recorded_at(
-    raw_recorded_at: Any,
-    decision_date: str,
-    effective_date: str,
-    label: str,
-) -> str:
-    recorded_cst = _parse_tz_aware_iso_datetime(raw_recorded_at, f"{label}.recorded_at")
-    dec_dt = date.fromisoformat(decision_date)
-    eff_dt = date.fromisoformat(effective_date)
-    dec_start = datetime(dec_dt.year, dec_dt.month, dec_dt.day, 0, 0, 0, tzinfo=CHINA_TZ)
-    eff_open = datetime(
-        eff_dt.year, eff_dt.month, eff_dt.day, MARKET_OPEN_TIME.hour, MARKET_OPEN_TIME.minute, 0, tzinfo=CHINA_TZ
-    )
-    if recorded_cst < dec_start:
-        raise ValueError(
-            f"{label}.recorded_at ({recorded_cst.isoformat()}) precedes decision_date ({decision_date})"
-        )
-    if recorded_cst >= eff_open:
-        raise ValueError(
-            f"{label}.recorded_at ({recorded_cst.isoformat()}) must precede effective_date market open "
-            f"({eff_open.isoformat()})"
-        )
-    return recorded_cst.isoformat()
-
-
-def _normalize_regime_for_hash(raw_value: Any) -> str:
-    """Normalize a regime string consistently with sector_radar (strip + map UNRATED -> TRANSITION)."""
-    text = str(raw_value or "").strip()
-    return "TRANSITION" if text == "UNRATED" else text
-
-
-def _extract_normalized_record_regime(record: Mapping[str, Any], label: str) -> str:
-    """Extract and validate the single normalized target regime used by both matching and validation."""
-    has_regime = "regime" in record and record.get("regime") is not None
-    has_new = "new_regime" in record and record.get("new_regime") is not None
-    if has_regime and has_new:
-        norm_regime = _normalized_regime(record.get("regime"), f"{label}.regime")
-        norm_new = _normalized_regime(record.get("new_regime"), f"{label}.new_regime")
-        if norm_regime != norm_new:
-            raise ValueError(
-                f"{label} has conflicting regime ({norm_regime!r}) and new_regime ({norm_new!r})"
-            )
-        return norm_regime
-    if has_regime:
-        return _normalized_regime(record.get("regime"), f"{label}.regime")
-    if has_new:
-        return _normalized_regime(record.get("new_regime"), f"{label}.new_regime")
-    raise ValueError(f"{label} missing target regime field ('regime' or 'new_regime')")
-
-
-def compute_regime_decision_sha256(raw_record: Mapping[str, Any], recorded_cst_iso: str) -> str:
-    """Compute canonical SHA-256 of a LIVE regime record (normalized regimes) matching sector_radar."""
-    trigger_alerts = (
-        raw_record.get("trigger_alerts")
-        if raw_record.get("has_trigger_alerts", "trigger_alerts" in raw_record)
-        else None
-    )
-    raw_new = raw_record.get("new_regime") if raw_record.get("new_regime") is not None else raw_record.get("regime")
-    payload = {
-        "record_id": str(raw_record.get("record_id") or "").strip(),
-        "decision_date": str(raw_record.get("decision_date") or "").strip(),
-        "effective_date": str(raw_record.get("effective_date") or "").strip(),
-        "symbol": str(raw_record.get("symbol") or "").strip(),
-        "prev_regime": _normalize_regime_for_hash(raw_record.get("prev_regime")),
-        "new_regime": _normalize_regime_for_hash(raw_new),
-        "record_type": str(raw_record.get("record_type") or "").strip(),
-        "recorded_at_cst": recorded_cst_iso,
-        "trigger_alerts": list(trigger_alerts) if isinstance(trigger_alerts, list) else trigger_alerts,
-        "card_path": raw_record.get("card_path"),
-        "decision_ref": raw_record.get("decision_ref"),
-    }
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _extract_decision_entry_block(decisions_text: str, anchor_id: str) -> str | None:
-    normalized = decisions_text.replace("\r\n", "\n").replace("\r", "\n")
-    marker = f'<a id="{anchor_id}"></a>'
-    lines = normalized.splitlines()
-    start_idx: int | None = None
-    for idx, line in enumerate(lines):
-        if line.strip() == marker:
-            start_idx = idx
-            break
-    if start_idx is None:
-        return None
-    end_idx = len(lines)
-    for idx in range(start_idx + 1, len(lines)):
-        stripped = lines[idx].strip()
-        if stripped.startswith('<a id="') or stripped == "---" or stripped.startswith("## "):
-            end_idx = idx
-            break
-    return "\n".join(lines[start_idx:end_idx]).strip()
-
-
-def _resolve_live_decision_entry_sha256(
-    raw_record: Mapping[str, Any],
-    *,
-    regime_path: Path,
-    label: str,
-) -> tuple[str, Path, str]:
-    """Validate that a file-backed LIVE decision_ref points to an existing ledger file and #anchor block."""
-    raw_ref = raw_record.get("decision_ref")
-    if not isinstance(raw_ref, str) or not raw_ref.strip() or "#" not in raw_ref:
-        raise ValueError(
-            f"{label} LIVE record decision_ref must include a ledger path and #anchor "
-            f"(e.g. '2026_decisions.md#2026-11-26-510720.SH'), got {raw_ref!r}"
-        )
-    decision_ref = raw_ref.strip()
-    ref_file, anchor_id = decision_ref.split("#", 1)
-    ref_file = ref_file.strip()
-    anchor_id = anchor_id.strip()
-    if not ref_file or not anchor_id:
-        raise ValueError(f"{label} LIVE record decision_ref is missing ledger file or #anchor: {decision_ref!r}")
-    if Path(ref_file).is_absolute():
-        raise ValueError(f"{label} decision_ref must be relative to journal directory: {decision_ref!r}")
-
-    journal_dir = regime_path.resolve().parent
-    ref_path = (journal_dir / ref_file).resolve()
-    if not ref_path.is_relative_to(journal_dir):
-        raise ValueError(f"{label} decision_ref escapes journal directory: {decision_ref!r}")
-    if not ref_path.is_file():
-        raise ValueError(f"{label} pre_market_proof decision_ref file not found: {ref_path}")
-
-    block = _extract_decision_entry_block(ref_path.read_text(encoding="utf-8"), anchor_id)
-    if block is None or not block.strip():
-        raise ValueError(f"{label} decision_ref anchor {anchor_id!r} not found in {ref_path}")
-    return hashlib.sha256(block.encode("utf-8")).hexdigest(), ref_path, anchor_id
-
-
-def _infer_radar_repo_root(regime_path: Path) -> Path | None:
-    resolved = regime_path.resolve()
-    if (
-        len(resolved.parents) >= 3
-        and resolved.parent.name == "journal"
-        and resolved.parents[1].name == "project_content"
-    ):
-        return resolved.parents[2]
-    return None
-
-
-def _resolve_proof_receipt_path(regime_path: Path, raw_receipt_path: Any) -> Path:
-    if not isinstance(raw_receipt_path, str) or not raw_receipt_path.strip():
-        raise ValueError("pre_market_proof.receipt_path must be a non-empty relative path")
-    rel_text = raw_receipt_path.strip()
-    rel_path = Path(rel_text)
-    if rel_path.is_absolute():
-        raise ValueError(f"pre_market_proof.receipt_path must be relative, got {rel_text!r}")
-
-    journal_dir = regime_path.resolve().parent
-    candidate = (journal_dir / rel_path).resolve()
-    if candidate.is_relative_to(journal_dir) and candidate.is_file():
-        return candidate
-    repo_root = _infer_radar_repo_root(regime_path)
-    if repo_root is not None:
-        root_candidate = (repo_root / rel_path).resolve()
-        if root_candidate.is_relative_to(repo_root) and root_candidate.is_file():
-            return root_candidate
-        if not candidate.is_relative_to(journal_dir) and not root_candidate.is_relative_to(repo_root):
-            raise ValueError(f"pre_market_proof.receipt_path escapes repository root: {rel_text!r}")
-    elif not candidate.is_relative_to(journal_dir):
-        raise ValueError(f"pre_market_proof.receipt_path escapes journal directory: {rel_text!r}")
-    raise ValueError(f"Missing LIVE pre_market_proof receipt file: {candidate}")
-
-
-def _find_git_root(path: Path) -> Path | None:
-    resolved = path.resolve()
-    start = resolved if resolved.is_dir() else resolved.parent
-    for parent in (start, *start.parents):
-        if (parent / ".git").exists():
-            return parent
-    return None
-
-
-def _verify_receipt_pre_market_timestamp(
-    receipt_abs: Path,
-    eff_open: datetime,
-    label: str,
-) -> None:
-    """Verify local lightweight pre-market receipt via Git commit time or file mtime < eff_open."""
-    git_root = _find_git_root(receipt_abs)
-    if git_root is not None:
-        try:
-            rel_posix = receipt_abs.resolve().relative_to(git_root.resolve()).as_posix()
-            status_proc = subprocess.run(
-                ["git", "-c", "core.quotePath=false", "-C", str(git_root), "status", "--porcelain", "--", rel_posix],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
-            log_proc = subprocess.run(
-                [
-                    "git",
-                    "-c",
-                    "core.quotePath=false",
-                    "-C",
-                    str(git_root),
-                    "log",
-                    "-n",
-                    "1",
-                    "--format=%H%x09%aI%x09%cI",
-                    "--",
-                    rel_posix,
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
-            if status_proc.returncode == 0 and log_proc.returncode == 0:
-                status_out = status_proc.stdout.strip()
-                log_out = log_proc.stdout.strip()
-                if log_out:
-                    _, author_iso, committer_iso = log_out.split("\t", 2)
-                    author_dt = _parse_tz_aware_iso_datetime(author_iso, f"{label}.git_author_date")
-                    committer_dt = _parse_tz_aware_iso_datetime(committer_iso, f"{label}.git_committer_date")
-                    if author_dt >= eff_open or committer_dt >= eff_open:
-                        raise ValueError(
-                            f"{label} pre_market_proof Git commit timestamp ({committer_dt.isoformat()}) "
-                            f"must precede effective_date market open ({eff_open.isoformat()})"
-                        )
-                    if not status_out:
-                        return
-        except OSError:
-            pass
-
-    mtime_dt = datetime.fromtimestamp(receipt_abs.stat().st_mtime, tz=CHINA_TZ)
-    if mtime_dt >= eff_open:
-        raise ValueError(
-            f"{label} pre_market_proof file write time ({mtime_dt.isoformat()}) "
-            f"must precede effective_date market open ({eff_open.isoformat()})"
-        )
-
-
-def _verify_live_pre_market_proof(
-    raw_record: Mapping[str, Any],
-    *,
-    regime_path: Path,
-    symbol: str,
-    decision_date: str,
-    effective_date: str,
-    recorded_cst_iso: str,
-    label: str,
-) -> dict[str, Any]:
-    proof = raw_record.get("pre_market_proof")
-    if not isinstance(proof, Mapping):
-        raise ValueError(f"{label} LIVE record missing verifiable pre_market_proof")
-    raw_sha = proof.get("decision_sha256")
-    if not isinstance(raw_sha, str) or not SHA256_PATTERN.fullmatch(raw_sha):
-        raise ValueError(f"{label}.pre_market_proof.decision_sha256 is invalid or missing")
-
-    expected_sha = compute_regime_decision_sha256({"symbol": symbol, **raw_record}, recorded_cst_iso)
-    if raw_sha != expected_sha:
-        raise ValueError(
-            f"{label}.pre_market_proof.decision_sha256 ({raw_sha}) does not match record payload ({expected_sha})"
-        )
-
-    rec_id = str(raw_record.get("record_id") or "").strip()
-    prev_reg = _normalize_regime_for_hash(raw_record.get("prev_regime"))
-    raw_new = raw_record.get("new_regime") if raw_record.get("new_regime") is not None else raw_record.get("regime")
-    new_reg = _normalize_regime_for_hash(raw_new)
-    recorded_dt = _parse_tz_aware_iso_datetime(recorded_cst_iso, f"{label}.recorded_at")
-
-    receipt_abs = _resolve_proof_receipt_path(regime_path, proof.get("receipt_path"))
-    receipt = _read_json_object(receipt_abs, f"{label}.pre_market_proof.receipt")
-    expected_fields = {
-        "record_id": rec_id,
-        "decision_date": decision_date,
-        "effective_date": effective_date,
-        "symbol": symbol,
-        "prev_regime": prev_reg,
-        "new_regime": new_reg,
-        "record_type": "LIVE",
-        "decision_sha256": expected_sha,
-    }
-    for key, expected_val in expected_fields.items():
-        actual_val = (
-            _normalize_regime_for_hash(receipt.get(key))
-            if key in ("prev_regime", "new_regime")
-            else str(receipt.get(key) or "").strip()
-        )
-        if actual_val != expected_val:
-            raise ValueError(
-                f"{label} pre_market_proof receipt field {key}={receipt.get(key)!r} "
-                f"does not match record {expected_val!r}"
-            )
-
-    receipt_recorded_dt = _parse_tz_aware_iso_datetime(
-        receipt.get("recorded_at"), f"{label}.pre_market_proof.receipt.recorded_at"
-    )
-    if receipt_recorded_dt != recorded_dt:
-        raise ValueError(
-            f"{label} pre_market_proof receipt recorded_at ({receipt_recorded_dt.isoformat()}) "
-            f"does not match record ({recorded_dt.isoformat()})"
-        )
-
-    entry_sha = receipt.get("decision_entry_sha256")
-    if not isinstance(entry_sha, str) or not SHA256_PATTERN.fullmatch(entry_sha):
-        raise ValueError(f"{label} pre_market_proof decision_entry_sha256 is missing or invalid: {entry_sha!r}")
-    if "decision_entry_sha256" in proof and proof.get("decision_entry_sha256") != entry_sha:
-        raise ValueError(f"{label} pre_market_proof.decision_entry_sha256 does not match receipt")
-    if "decision_ref" in receipt and receipt.get("decision_ref") != raw_record.get("decision_ref"):
-        raise ValueError(
-            f"{label} pre_market_proof receipt decision_ref ({receipt.get('decision_ref')!r}) "
-            f"does not match record ({raw_record.get('decision_ref')!r})"
-        )
-    actual_entry_sha, _, anchor_id = _resolve_live_decision_entry_sha256(
-        raw_record, regime_path=regime_path, label=label
-    )
-    if actual_entry_sha != entry_sha:
-        raise ValueError(
-            f"{label} pre_market_proof decision_entry_sha256 does not match frozen text ({anchor_id})"
-        )
-
-    eff_dt = date.fromisoformat(effective_date)
-    eff_open = datetime(
-        eff_dt.year, eff_dt.month, eff_dt.day, MARKET_OPEN_TIME.hour, MARKET_OPEN_TIME.minute, 0, tzinfo=CHINA_TZ
-    )
-    _verify_receipt_pre_market_timestamp(receipt_abs, eff_open, label)
-    return receipt
-
-
-def _canonical_backfill_record(rec: Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(rec.get("raw_record"), Mapping):
-        entry = json.loads(json.dumps(dict(rec["raw_record"]), ensure_ascii=False))
-        entry["symbol"] = str(rec.get("symbol") or entry.get("symbol") or "")
-        if "recorded_at" in rec:
-            entry["recorded_at"] = rec["recorded_at"]
-        if "time_evidence_boundary" in rec:
-            entry["time_evidence_boundary"] = rec["time_evidence_boundary"]
-        return entry
-    return {
-        key: val
-        for key, val in rec.items()
-        if key != "has_trigger_alerts"
-    }
-
-
-def compute_backfill_digest(
-    records: Sequence[Mapping[str, Any]],
-    *,
-    anchor_start_date: str | None = None,
-    initial_regimes: Mapping[str, str] | None = None,
-) -> str:
-    """Compute a deterministic SHA-256 digest binding the full BACKFILL record set and initial anchor state."""
-    canonical_items = [
-        _canonical_backfill_record(rec)
-        for rec in sorted(
-            records,
-            key=lambda item: (
-                str(item.get("effective_date") or ""),
-                str(item.get("decision_date") or ""),
-                str(item.get("record_id") or ""),
-                str(item.get("symbol") or ""),
-            ),
-        )
-    ]
-    envelope: Any = canonical_items
-    if anchor_start_date is not None or initial_regimes is not None:
-        envelope = {
-            "anchor_start_date": anchor_start_date,
-            "initial_regimes": dict(sorted((initial_regimes or {}).items())),
-            "records": canonical_items,
-        }
-    payload = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-@dataclass(frozen=True)
-class RegimeHistory:
-    """Validated regime history with effective-date lookup and LIVE/BACKFILL provenance."""
-
-    schema_version: str
-    anchor_start_date: str
-    initial_regimes: dict[str, str]
-    records_by_symbol: dict[str, list[dict[str, Any]]]
-    source_path: Path | None = None
-
-    def regime_for(self, symbol: str, trade_date: str) -> str:
-        """Return the latest regime effective on ``trade_date`` for ``symbol``."""
-        resolved_date = _normalize_iso_date(trade_date, "trade_date")
-        if resolved_date < self.anchor_start_date:
-            raise ValueError(
-                f"trade_date {resolved_date} precedes regime-history anchor "
-                f"{self.anchor_start_date}"
-            )
-        if symbol not in self.initial_regimes:
-            raise KeyError(f"No initial regime for symbol {symbol!r}")
-
-        result = _normalized_regime(
-            self.initial_regimes[symbol], f"regime_history.initial_regimes[{symbol}]"
-        )
-        for idx, record in enumerate(self.records_by_symbol.get(symbol, [])):
-            if record["effective_date"] > resolved_date:
-                break
-            result = _extract_normalized_record_regime(record, f"regime_history[{symbol}][{idx}]")
-        return result
-
-    def all_records(self) -> list[dict[str, Any]]:
-        """Return all regime records sorted deterministically by (effective_date, symbol)."""
-        flattened = [
-            {"symbol": symbol, **record}
-            for symbol, records in self.records_by_symbol.items()
-            for record in records
-        ]
-        flattened.sort(
-            key=lambda rec: (
-                rec["effective_date"],
-                rec.get("decision_date") or "",
-                rec.get("record_id") or "",
-                rec["symbol"],
-            )
-        )
-        return flattened
-
-    def records_effective_on(self, trade_date: str) -> list[dict[str, Any]]:
-        """Return records taking effect at market open on ``trade_date``."""
-        resolved_date = _normalize_iso_date(trade_date, "trade_date")
-        return [
-            record
-            for record in self.all_records()
-            if record["effective_date"] == resolved_date
-        ]
-
-    def backfill_records_through(self, trade_date: str) -> list[dict[str, Any]]:
-        """Return all BACKFILL records with effective_date <= ``trade_date``."""
-        resolved_date = _normalize_iso_date(trade_date, "trade_date")
-        return [
-            rec
-            for rec in self.all_records()
-            if rec.get("record_type") == "BACKFILL" and rec["effective_date"] <= resolved_date
-        ]
-
-    def validate_for_run_mode(
-        self,
-        run_mode: str,
-        processed_dates: Sequence[str],
-        *,
-        forward_eval_start_date: str | None = None,
-        last_processed_date: str | None = None,
-        backfill_replay_window: Mapping[str, Any] | None = None,
-        routing_checkpoint: Mapping[str, Any] | None = None,
-        has_checkpoint_state: bool = False,
-    ) -> None:
-        """Enforce formal forward-run vs explicit replay boundary on LIVE/BACKFILL records and checkpoint lineage."""
-        if run_mode not in {"formal", "replay"}:
-            raise ValueError(f"Unsupported run_mode {run_mode!r}; expected 'formal' or 'replay'")
-        stepped_list = sorted(
-            {_normalize_iso_date(day, "processed_date") for day in processed_dates}
-        )
-        stepped_set = set(stepped_list)
-        resolved_last = (
-            _normalize_iso_date(last_processed_date, "last_processed_date")
-            if last_processed_date is not None
-            else None
-        )
-        through_candidates = [*stepped_list]
-        if resolved_last is not None:
-            through_candidates.append(resolved_last)
-        through_date = max(through_candidates) if through_candidates else None
-        eval_start = (
-            _normalize_iso_date(forward_eval_start_date, "forward_eval_start_date")
-            if forward_eval_start_date is not None
-            else None
-        )
-        win_start: str | None = None
-        win_end: str | None = None
-        if backfill_replay_window is not None:
-            win_start = _normalize_iso_date(
-                backfill_replay_window.get("start_date"), "backfill_replay_window.start_date"
-            )
-            win_end = _normalize_iso_date(
-                backfill_replay_window.get("end_date"), "backfill_replay_window.end_date"
-            )
-
-        for symbol, records in sorted(self.records_by_symbol.items()):
-            for idx, record in enumerate(records):
-                label = f"regime_history[{symbol}][{idx}]"
-                record_type = record.get("record_type")
-                if record_type not in REGIME_RECORD_TYPES:
-                    raise ValueError(
-                        f"{label} has invalid record_type {record_type!r}; "
-                        f"expected one of {sorted(REGIME_RECORD_TYPES)}"
-                    )
-                effective_date = _normalize_iso_date(
-                    record.get("effective_date"), f"{label}.effective_date"
-                )
-                # Ensure matching (regime_for) and validation inspect the exact same normalized regime field.
-                _extract_normalized_record_regime(record, label)
-                decision_date = record.get("decision_date")
-                if record_type == "LIVE":
-                    if not decision_date:
-                        raise ValueError(f"{label} LIVE record lacks decision_date")
-                    decision_date = _normalize_iso_date(decision_date, f"{label}.decision_date")
-                    if effective_date <= decision_date:
-                        raise ValueError(
-                            f"{label} effective_date {effective_date} must strictly follow decision_date {decision_date}"
-                        )
-                    recorded_cst_iso = _validate_live_recorded_at(
-                        record.get("recorded_at"),
-                        decision_date,
-                        effective_date,
-                        label,
-                    )
-                    if self.source_path is not None:
-                        _verify_live_pre_market_proof(
-                            {"symbol": symbol, **record},
-                            regime_path=self.source_path,
-                            symbol=symbol,
-                            decision_date=decision_date,
-                            effective_date=effective_date,
-                            recorded_cst_iso=recorded_cst_iso,
-                            label=label,
-                        )
-                    elif record.get("pre_market_proof") is not None:
-                        proof = record.get("pre_market_proof")
-                        if not isinstance(proof, Mapping):
-                            raise ValueError(f"{label}.pre_market_proof must be a JSON object")
-                        raw_sha = proof.get("decision_sha256")
-                        if not isinstance(raw_sha, str) or not SHA256_PATTERN.fullmatch(raw_sha):
-                            raise ValueError(f"{label}.pre_market_proof.decision_sha256 is invalid or missing")
-                        expected_sha = compute_regime_decision_sha256(
-                            {"symbol": symbol, **record}, recorded_cst_iso
-                        )
-                        if raw_sha != expected_sha:
-                            raise ValueError(
-                                f"{label}.pre_market_proof.decision_sha256 ({raw_sha}) "
-                                f"does not match record payload ({expected_sha})"
-                            )
-                else:
-                    raw_recorded_at = record.get("recorded_at")
-                    raw_boundary = record.get("time_evidence_boundary")
-                    if raw_recorded_at is None:
-                        if not isinstance(raw_boundary, str) or not raw_boundary.strip():
-                            raise ValueError(
-                                f"{label} BACKFILL record with recorded_at=null requires non-empty time_evidence_boundary"
-                            )
-                    else:
-                        _parse_tz_aware_iso_datetime(raw_recorded_at, f"{label}.recorded_at")
-                    if run_mode == "formal" and eval_start is not None and effective_date >= eval_start:
-                        raise ValueError(
-                            f"正式前瞻运行拒绝消费 BACKFILL 路由记录: {symbol} "
-                            f"{record.get('record_id') or '(no-id)'} effective_date={effective_date}; "
-                            "历史回放或状态初始化请显式使用 --mode replay"
-                        )
-
-        prior_backfills = (
-            self.backfill_records_through(resolved_last)
-            if resolved_last is not None
-            else []
-        )
-        all_through_backfills = (
-            self.backfill_records_through(through_date)
-            if through_date is not None
-            else []
-        )
-
-        verified_replay_dates_list: list[str] = []
-        if has_checkpoint_state and resolved_last is not None:
-            if not isinstance(routing_checkpoint, Mapping):
-                raise ValueError(
-                    f"{run_mode} 运行拒绝沿用未绑定 BACKFILL 初始化证明的旧检查点({resolved_last}): "
-                    "请使用 --mode replay --from-scratch 从起算日重建可核验检查点"
-                )
-            verified_through = routing_checkpoint.get("verified_through_date")
-            verified_replay_through = routing_checkpoint.get("verified_replay_through_date")
-            raw_replay_dates = routing_checkpoint.get("verified_replay_dates")
-            verified_count = routing_checkpoint.get("verified_backfill_count")
-            verified_digest = routing_checkpoint.get("verified_backfill_digest")
-            expected_prior_digest = compute_backfill_digest(
-                prior_backfills,
-                anchor_start_date=self.anchor_start_date,
-                initial_regimes=self.initial_regimes,
-            )
-
-            replay_dates_valid = isinstance(raw_replay_dates, list)
-            if replay_dates_valid:
-                prev_day: str | None = None
-                for raw_day in raw_replay_dates:
-                    if not isinstance(raw_day, str) or not ISO_DATE_PATTERN.match(raw_day):
-                        replay_dates_valid = False
-                        break
-                    try:
-                        norm_day = date.fromisoformat(raw_day).isoformat()
-                    except ValueError:
-                        replay_dates_valid = False
-                        break
-                    if norm_day != raw_day or norm_day > resolved_last or (prev_day is not None and norm_day <= prev_day):
-                        replay_dates_valid = False
-                        break
-                    verified_replay_dates_list.append(norm_day)
-                    prev_day = norm_day
-                if replay_dates_valid:
-                    if verified_replay_dates_list:
-                        if verified_replay_through != verified_replay_dates_list[-1]:
-                            replay_dates_valid = False
-                    elif verified_replay_through is not None:
-                        replay_dates_valid = False
-
-            if (
-                verified_through != resolved_last
-                or not replay_dates_valid
-                or type(verified_count) is not int
-                or verified_count != len(prior_backfills)
-                or verified_digest != expected_prior_digest
-            ):
-                raise ValueError(
-                    f"{run_mode} 运行检测到检查点({resolved_last})之前的 BACKFILL/初始化台账与已核验检查点不一致"
-                    f"（检查点 through={verified_through!r}, count={verified_count!r}; "
-                    f"台账 count={len(prior_backfills)}）: "
-                    "新增、改写或删除历史 BACKFILL 后必须使用 --mode replay --from-scratch 从起算日重建"
-                    "或从受影响日期之前经核验的状态重新回放"
-                )
-
-        if run_mode == "formal":
-            if not has_checkpoint_state or resolved_last is None:
-                if all_through_backfills:
-                    first_rec = all_through_backfills[0]
-                    raise ValueError(
-                        f"正式前瞻运行拒绝消费 BACKFILL 路由记录: {first_rec['symbol']} "
-                        f"{first_rec.get('record_id') or '(no-id)'} effective_date={first_rec['effective_date']}; "
-                        "历史回放或状态初始化请显式使用 --mode replay"
-                    )
-            else:
-                for rec in all_through_backfills:
-                    eff = rec["effective_date"]
-                    if eff > resolved_last or eff in stepped_set:
-                        raise ValueError(
-                            f"正式前瞻运行拒绝消费 BACKFILL 路由记录: {rec['symbol']} "
-                            f"{rec.get('record_id') or '(no-id)'} effective_date={eff}; "
-                            "历史回放或状态初始化请显式使用 --mode replay"
-                        )
-                if prior_backfills:
-                    if win_start is None or win_end is None:
-                        first_rec = prior_backfills[0]
-                        raise ValueError(
-                            "正式前瞻运行检测到已生效 BACKFILL 路由记录，但未配置初始化回放区间 backfill_replay_window: "
-                            f"{first_rec['symbol']} {first_rec.get('record_id') or '(no-id)'} "
-                            f"effective_date={first_rec['effective_date']}"
-                        )
-                    replayed_set = set(verified_replay_dates_list)
-                    for rec in prior_backfills:
-                        eff = rec["effective_date"]
-                        if not (win_start <= eff <= win_end):
-                            raise ValueError(
-                                f"正式前瞻运行拒绝沿用超出初始化回放区间({win_start}..{win_end})的 BACKFILL 路由记录: "
-                                f"{rec['symbol']} {rec.get('record_id') or '(no-id)'} effective_date={eff}"
-                            )
-                        if eff not in replayed_set:
-                            raise ValueError(
-                                "正式前瞻运行检测到未在初始化回放期内通过 --mode replay 实际步进核验的 BACKFILL 记录: "
-                                f"{rec['symbol']} {rec.get('record_id') or '(no-id)'} effective_date={eff}; "
-                                "请使用 --mode replay 从起算日或受影响日期前重建"
-                            )
-
-    def routing_stats_through(
-        self,
-        trade_date: str,
-        *,
-        forward_eval_start_date: str | None = None,
-    ) -> dict[str, Any]:
-        """Summarize LIVE vs BACKFILL counts through ``trade_date``, excluding BACKFILL from LIVE stats."""
-        resolved_date = _normalize_iso_date(trade_date, "trade_date")
-        eval_start = (
-            _normalize_iso_date(forward_eval_start_date, "forward_eval_start_date")
-            if forward_eval_start_date is not None
-            else None
-        )
-        through_records = [
-            rec for rec in self.all_records() if rec["effective_date"] <= resolved_date
-        ]
-        live_records = [rec for rec in through_records if rec.get("record_type") == "LIVE"]
-        backfill_records = [rec for rec in through_records if rec.get("record_type") == "BACKFILL"]
-        forward_live_records = (
-            [rec for rec in live_records if rec["effective_date"] >= eval_start]
-            if eval_start is not None
-            else []
-        )
-        return {
-            "through_date": resolved_date,
-            "forward_eval_start_date": eval_start,
-            "live_records_applied": len(live_records),
-            "forward_live_records_applied": len(forward_live_records),
-            "backfill_records_excluded": len(backfill_records),
-            "live_record_ids": [rec.get("record_id") or "" for rec in live_records],
-            "backfill_record_ids": [rec.get("record_id") or "" for rec in backfill_records],
-        }
-
-
-@dataclass(frozen=True)
-class CorporateActionsLedger:
-    """Normalized and validated QuantData corporate-actions ledger."""
-
-    schema_version: str
-    as_of: str
-    cash_dividends_by_symbol: dict[str, list[dict[str, Any]]]
-    splits_by_symbol: dict[str, list[dict[str, Any]]]
-    unverified_events: list[dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class MarketBundle:
-    """Unified read-only market data, metadata, and QRI calendar alignment."""
-
-    config: dict[str, Any]
-    benchmark: str
-    sectors: list[str]
-    symbols: list[str]
-    bars: dict[str, pd.DataFrame]
-    adjusted_bars: dict[str, pd.DataFrame]
-    watchlist: dict[str, dict[str, Any]]
-    dividends: dict[str, dict[str, float]]
-    splits: dict[str, list[dict[str, Any]]]
-    regime_history: RegimeHistory
-    common_end_date: str
-    common_trading_dates: list[str]
-    authoritative_trading_dates: list[str]
-    suspension_dates_by_symbol: dict[str, list[str]]
-    lagged_dates_by_symbol: dict[str, list[str]]
-    metadata: dict[str, Any]
-
-    @property
-    def lag_warnings(self) -> list[dict[str, Any]]:
-        """Explicit warnings for symbols lagging behind the latest trading date."""
-        return self.metadata["lag_warnings"]
 
 
 def _read_json_object(path: Path, label: str) -> dict[str, Any]:
@@ -882,11 +118,9 @@ def _validate_sim_config(
     base_root: Path | None = None,
 ) -> dict[str, Any]:
     required_top_keys = (
-        "project_name",
         "upstream_paths",
         "account_defaults",
         "strategies",
-        "universe",
     )
     for key in required_top_keys:
         if key not in config:
@@ -911,57 +145,118 @@ def _validate_sim_config(
             )
         resolved_upstream[key] = str(resolve_config_path(resolved_base, val.strip()))
 
-    if "start_date" not in config:
-        raise ValueError(f"Missing required config key 'start_date' in {source_label}")
-    start_date = _normalize_iso_date(config["start_date"], "start_date")
-
-    if config.get("forward_eval_start_date") is not None:
-        fwd_start = _normalize_iso_date(
-            config["forward_eval_start_date"], "forward_eval_start_date"
-        )
-        if fwd_start < start_date:
-            raise ValueError(
-                f"forward_eval_start_date {fwd_start} precedes start_date {start_date}"
-            )
-    if config.get("backfill_replay_window") is not None:
-        window = config["backfill_replay_window"]
-        if not isinstance(window, Mapping):
-            raise ValueError(f"'backfill_replay_window' must be a JSON object in {source_label}")
-        win_start = _normalize_iso_date(window.get("start_date"), "backfill_replay_window.start_date")
-        win_end = _normalize_iso_date(window.get("end_date"), "backfill_replay_window.end_date")
-        if win_start > win_end:
-            raise ValueError(
-                f"backfill_replay_window start_date {win_start} exceeds end_date {win_end}"
-            )
-
-    universe = config["universe"]
-    if not isinstance(universe, Mapping):
-        raise ValueError(f"'universe' must be a JSON object in {source_label}")
-    benchmark = universe.get("benchmark")
-    sectors = universe.get("sectors")
+    benchmark = config.get("benchmark")
     if not isinstance(benchmark, str) or not benchmark.strip():
-        raise ValueError(f"'universe.benchmark' must be a non-empty string in {source_label}")
-    if (
-        not isinstance(sectors, list)
-        or not sectors
-        or any(not isinstance(sym, str) or not sym.strip() for sym in sectors)
+        raise ValueError(f"'benchmark' must be a non-empty string in {source_label}")
+
+    defaults = config["account_defaults"]
+    if not isinstance(defaults, Mapping):
+        raise ValueError(f"'account_defaults' must be a JSON object in {source_label}")
+    for key in ("initial_capital", "commission_rate", "min_commission"):
+        if key not in defaults:
+            raise ValueError(f"Missing 'account_defaults.{key}' in {source_label}")
+        _parse_positive_float(defaults[key], f"account_defaults.{key}")
+    if "stamp_duty_rate" not in defaults:
+        raise ValueError(f"Missing 'account_defaults.stamp_duty_rate' in {source_label}")
+    stamp_duty = defaults["stamp_duty_rate"]
+    if isinstance(stamp_duty, bool) or not isinstance(stamp_duty, (int, float)):
+        raise ValueError(f"'account_defaults.stamp_duty_rate' must be a number in {source_label}")
+    if not math.isfinite(float(stamp_duty)) or float(stamp_duty) < 0.0:
+        raise ValueError(f"'account_defaults.stamp_duty_rate' must be finite and >= 0 in {source_label}")
+    lot_size = defaults.get("lot_size")
+    if type(lot_size) is not int or lot_size <= 0:
+        raise ValueError(f"'account_defaults.lot_size' must be a positive integer in {source_label}")
+    if not isinstance(defaults.get("dividend_reinvest"), bool):
+        raise ValueError(f"'account_defaults.dividend_reinvest' must be a boolean in {source_label}")
+
+    strategies = config["strategies"]
+    if not isinstance(strategies, Mapping):
+        raise ValueError(f"'strategies' must be a JSON object in {source_label}")
+
+    # V4 运行目录：显式配置优先，默认仓根 configs/、output/、archive/。
+    resolved_dirs: dict[str, str] = {}
+    for key, default_name in (
+        ("configs_dir", "configs"),
+        ("output_dir", "output"),
+        ("archive_dir", "archive"),
     ):
-        raise ValueError(
-            f"'universe.sectors' must be a non-empty list of symbol strings in {source_label}"
-        )
+        raw = config.get(key)
+        if raw is None:
+            resolved = resolved_base / default_name
+        else:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"'{key}' must be a non-empty string in {source_label}")
+            resolved = resolve_config_path(resolved_base, raw.strip())
+        resolved_dirs[key] = str(resolved)
 
     normalized = dict(config)
+    normalized["benchmark"] = benchmark.strip()
     normalized["upstream_paths"] = resolved_upstream
+    normalized.update(resolved_dirs)
     return normalized
 
 
 def load_sim_config(
     config_path: str | Path = DEFAULT_SIM_CONFIG_PATH,
 ) -> dict[str, Any]:
-    """Load and validate sim_config.json."""
+    """Load and validate sim_config.json with runtime directory resolution."""
     path = Path(config_path).resolve()
     raw = _read_json_object(path, "sim_config")
     return _validate_sim_config(raw, str(path), base_root=_infer_repo_root(path))
+
+
+def load_symbol_config(
+    configs_dir: str | Path,
+    ticker: str,
+    defaults: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate one per-symbol config; missing fields fall back to shared defaults.
+
+    只读校验：自动创建（缺配置用默认值）与 null 起算日回写由 run_daily_sim 负责。
+    """
+    path = Path(configs_dir) / f"{ticker}.json"
+    if not path.is_file():
+        return {
+            "ticker": ticker,
+            "start_date": None,
+            "initial_capital": float(defaults["initial_capital"]),
+            "commission_rate": float(defaults["commission_rate"]),
+            "min_commission": float(defaults["min_commission"]),
+            "stamp_duty_rate": float(defaults["stamp_duty_rate"]),
+            "lot_size": int(defaults["lot_size"]),
+            "dividend_reinvest": bool(defaults["dividend_reinvest"]),
+        }
+    payload = _read_json_object(path, f"symbol config {path}")
+    if payload.get("ticker") != ticker:
+        raise ValueError(f"Symbol config ticker mismatch in {path}: {payload.get('ticker')!r}")
+    resolved = {
+        "ticker": ticker,
+        "start_date": payload.get("start_date"),
+        "initial_capital": payload.get("initial_capital", defaults["initial_capital"]),
+        "commission_rate": payload.get("commission_rate", defaults["commission_rate"]),
+        "min_commission": payload.get("min_commission", defaults["min_commission"]),
+        "stamp_duty_rate": payload.get("stamp_duty_rate", defaults["stamp_duty_rate"]),
+        "lot_size": payload.get("lot_size", defaults["lot_size"]),
+        "dividend_reinvest": payload.get("dividend_reinvest", defaults["dividend_reinvest"]),
+    }
+    if resolved["start_date"] is not None:
+        resolved["start_date"] = _normalize_iso_date(resolved["start_date"], f"{path}.start_date")
+    for key in ("initial_capital", "commission_rate", "min_commission"):
+        _parse_positive_float(resolved[key], f"{path}.{key}")
+    stamp_duty = resolved["stamp_duty_rate"]
+    if (
+        isinstance(stamp_duty, bool)
+        or not isinstance(stamp_duty, (int, float))
+        or not math.isfinite(float(stamp_duty))
+        or float(stamp_duty) < 0.0
+    ):
+        raise ValueError(f"{path}.stamp_duty_rate must be finite and >= 0")
+    resolved["stamp_duty_rate"] = float(stamp_duty)
+    if type(resolved["lot_size"]) is not int or resolved["lot_size"] <= 0:
+        raise ValueError(f"{path}.lot_size must be a positive integer")
+    if not isinstance(resolved["dividend_reinvest"], bool):
+        raise ValueError(f"{path}.dividend_reinvest must be a boolean")
+    return resolved
 
 
 def find_latest_tdx_csv(tdx_daily_dir: str | Path, symbol: str) -> Path:
@@ -1063,19 +358,12 @@ def _parse_split_events(raw_events: Any, symbol: str) -> list[dict[str, Any]]:
         effective_date = _normalize_iso_date(
             raw.get("effective_date"), f"{symbol} split_events[{idx}].effective_date"
         )
-        raw_record = raw.get("record_date")
-        record_date = (
-            _normalize_iso_date(raw_record, f"{symbol} split_events[{idx}].record_date")
-            if raw_record not in (None, "")
-            else None
-        )
         factor = _parse_positive_float(
             raw.get("factor"), f"{symbol} split_events[{idx}].factor"
         )
         parsed.append(
             {
                 "effective_date": effective_date,
-                "record_date": record_date,
                 "factor": factor,
                 "ratio_desc": str(raw.get("ratio_desc") or ""),
                 "source": str(raw.get("source") or ""),
@@ -1086,15 +374,20 @@ def _parse_split_events(raw_events: Any, symbol: str) -> list[dict[str, Any]]:
     return parsed
 
 
-def load_watchlist(watchlist_file: str | Path) -> dict[str, dict[str, Any]]:
-    """Load watchlist.json indexed by symbol with validated regime and split_events."""
+def load_watchlist(watchlist_file: str | Path) -> dict[str, Any]:
+    """Load watchlist.json; status is the sole on/off switch for tracking.
+
+    返回 {"benchmark": str, "symbols": {symbol: 信息}, "active": [symbol]}。
+    status/trade_ticker 等运行期字段直接来自 watchlist，不落入标的配置文件。
+    """
     path = Path(watchlist_file)
     payload = _read_json_object(path, "watchlist_file")
     universe = payload.get("universe")
     if not isinstance(universe, list) or not universe:
         raise ValueError(f"watchlist 'universe' must be a non-empty list: {path}")
 
-    result: dict[str, dict[str, Any]] = {}
+    benchmark = str(payload.get("benchmark") or "").strip()
+    symbols: dict[str, dict[str, Any]] = {}
     for idx, item in enumerate(universe):
         if not isinstance(item, Mapping):
             raise ValueError(f"watchlist universe[{idx}] must be a JSON object: {path}")
@@ -1102,26 +395,34 @@ def load_watchlist(watchlist_file: str | Path) -> dict[str, dict[str, Any]]:
         if not isinstance(raw_symbol, str) or not raw_symbol.strip():
             raise ValueError(f"watchlist universe[{idx}] missing valid 'symbol': {path}")
         symbol = raw_symbol.strip()
-        if symbol in result:
+        if symbol in symbols:
             raise ValueError(f"Duplicate symbol '{symbol}' in watchlist: {path}")
-
-        raw_regime = item.get("current_regime")
-        if not isinstance(raw_regime, str) or raw_regime.strip() not in ALLOWED_REGIMES:
+        status = str(item.get("status") or "").strip()
+        if status not in WATCHLIST_STATUSES:
             raise ValueError(
-                f"{symbol} has unsupported current_regime {raw_regime!r}; "
-                f"allowed={sorted(ALLOWED_REGIMES)}"
+                f"{symbol} has unsupported status {item.get('status')!r}; "
+                f"allowed={sorted(WATCHLIST_STATUSES)} in {path}"
             )
-        regime = raw_regime.strip()
-
-        split_events = _parse_split_events(item.get("split_events"), symbol)
-        result[symbol] = {
+        role = str(item.get("role") or "").strip()
+        if not benchmark and role == "benchmark":
+            benchmark = symbol
+        symbols[symbol] = {
             "symbol": symbol,
             "name": str(item.get("name") or ""),
-            "role": str(item.get("role") or ""),
-            "current_regime": regime,
-            "split_events": split_events,
+            "role": role,
+            "status": status,
+            "trade_ticker": str(item.get("trade_ticker") or "") or None,
+            "note": str((item.get("manual_valuation") or {}).get("note") or "")
+            if isinstance(item.get("manual_valuation"), Mapping)
+            else "",
         }
-    return result
+    if not benchmark or benchmark not in symbols:
+        raise ValueError(f"watchlist benchmark not found in universe: {path}")
+    active = sorted(
+        symbol for symbol, info in symbols.items()
+        if info["status"] == "active" and info["role"] != "benchmark"
+    )
+    return {"benchmark": benchmark, "symbols": symbols, "active": active}
 
 
 def _normalized_regime(raw_value: Any, label: str) -> str:
@@ -1131,6 +432,113 @@ def _normalized_regime(raw_value: Any, label: str) -> str:
         )
     value = raw_value.strip()
     return "TRANSITION" if value == "UNRATED" else value
+
+
+@dataclass(frozen=True)
+class RegimeHistory:
+    """sector_radar schema 3.0.0 single routing ledger with effective-date lookup."""
+
+    schema_version: str
+    records_by_symbol: dict[str, list[dict[str, str]]]
+    source_path: Path | None = None
+
+    def regime_for(self, symbol: str, trade_date: str) -> str:
+        """Latest state effective on ``trade_date``; symbols without records default to TRANSITION."""
+        resolved_date = _normalize_iso_date(trade_date, "trade_date")
+        result = "TRANSITION"
+        for record in self.records_by_symbol.get(symbol, []):
+            if record["date"] > resolved_date:
+                break
+            result = record["state"]
+        return result
+
+    def state_start_date(self, symbol: str, trade_date: str) -> str | None:
+        """First effective date of the state running on ``trade_date`` (None if default TRANSITION)."""
+        resolved_date = _normalize_iso_date(trade_date, "trade_date")
+        state: str | None = None
+        start: str | None = None
+        for record in self.records_by_symbol.get(symbol, []):
+            if record["date"] > resolved_date:
+                break
+            if record["state"] != state:
+                state = record["state"]
+                start = record["date"]
+        if state is None:
+            return None
+        return start
+
+
+def load_regime_history(regime_history_file: str | Path) -> RegimeHistory:
+    """Load the 3.0.0 single routing ledger (records_by_symbol {date,state,reason})."""
+    path = Path(regime_history_file)
+    payload = _read_json_object(path, "regime_history_file")
+    schema_version = payload.get("schema_version")
+    if schema_version != REGIME_HISTORY_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported regime-history schema_version {schema_version!r} in {path}; "
+            f"expected {REGIME_HISTORY_SCHEMA_VERSION!r}"
+        )
+    raw_records = payload.get("records_by_symbol")
+    if not isinstance(raw_records, Mapping):
+        raise ValueError(f"Missing or invalid 'records_by_symbol' object in {path}")
+
+    records_by_symbol: dict[str, list[dict[str, str]]] = {}
+    for symbol, raw_list in raw_records.items():
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError(f"Invalid symbol key in regime_history: {symbol!r}")
+        if not isinstance(raw_list, list):
+            raise ValueError(f"{symbol} records must be a list in {path}")
+        parsed: list[dict[str, str]] = []
+        previous_date: str | None = None
+        for idx, raw_record in enumerate(raw_list):
+            label = f"regime_history[{symbol}][{idx}]"
+            if not isinstance(raw_record, Mapping):
+                raise ValueError(f"{label} must be an object in {path}")
+            record_date = _normalize_iso_date(raw_record.get("date"), f"{label}.date")
+            state = _normalized_regime(raw_record.get("state"), f"{label}.state")
+            if previous_date is not None and record_date <= previous_date:
+                raise ValueError(
+                    f"{label} dates must be strictly ascending: {record_date}"
+                )
+            previous_date = record_date
+            parsed.append(
+                {
+                    "date": record_date,
+                    "state": state,
+                    "reason": str(raw_record.get("reason") or ""),
+                }
+            )
+        records_by_symbol[symbol.strip()] = parsed
+    return RegimeHistory(
+        schema_version=schema_version,
+        records_by_symbol=records_by_symbol,
+        source_path=path.resolve(),
+    )
+
+
+def regime_streak_days(
+    history: RegimeHistory,
+    symbol: str,
+    trade_date: str,
+    trading_dates: Sequence[str],
+) -> int:
+    """Count calendar trading days since the current state first took effect (inclusive)."""
+    state = history.regime_for(symbol, trade_date)
+    start = history.state_start_date(symbol, trade_date)
+    if start is None:
+        return 0
+    return sum(1 for day in trading_dates if start <= day <= trade_date)
+
+
+@dataclass(frozen=True)
+class CorporateActionsLedger:
+    """Normalized and validated QuantData corporate-actions ledger."""
+
+    schema_version: str
+    as_of: str
+    cash_dividends_by_symbol: dict[str, list[dict[str, Any]]]
+    splits_by_symbol: dict[str, list[dict[str, Any]]]
+    unverified_events: list[dict[str, Any]]
 
 
 def load_corporate_actions_ledger(
@@ -1210,16 +618,6 @@ def load_corporate_actions_ledger(
                         raise ValueError(
                             f"{symbol} {event_kind}[{idx}] VERIFIED event has invalid source_pdf_sha256"
                         )
-                elif source_pdf is not None or source_hash is not None:
-                    if (
-                        not isinstance(source_pdf, str) or not source_pdf.strip()
-                        or not isinstance(source_hash, str)
-                        or not SHA256_PATTERN.fullmatch(source_hash)
-                    ):
-                        raise ValueError(
-                            f"{symbol} {event_kind}[{idx}] PROVISIONAL event source_pdf and "
-                            "source_pdf_sha256 must both be null or both contain valid values"
-                        )
                 event = {
                     **dict(raw_event),
                     "symbol": symbol,
@@ -1266,7 +664,7 @@ def assess_corporate_actions_gate(
     target_date: str,
     unverified_events: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Apply the shared hard gate for ledger coverage and effective unverified events."""
+    """Shared hard gate for ledger coverage and effective unverified events."""
     resolved_as_of = _normalize_iso_date(as_of, "corporate_actions.as_of")
     resolved_target = _normalize_iso_date(target_date, "corporate_actions.target_date")
     reasons: list[str] = []
@@ -1295,203 +693,6 @@ def assess_corporate_actions_gate(
         "reasons": reasons,
         "unverified_events": active_unverified,
     }
-
-
-def load_regime_history(
-    regime_history_file: str | Path,
-    *,
-    trading_calendar: Sequence[str] | None = None,
-) -> RegimeHistory:
-    """Load route history, enforce Schema/T+1/LIVE-BACKFILL rules, and expose effective-date lookup."""
-    path = Path(regime_history_file)
-    payload = _read_json_object(path, "regime_history_file")
-    schema_version = payload.get("schema_version")
-    if schema_version != REGIME_HISTORY_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported regime-history schema_version {schema_version!r} in {path}; "
-            f"expected {REGIME_HISTORY_SCHEMA_VERSION!r}"
-        )
-    anchor = _normalize_iso_date(
-        payload.get("anchor_start_date"), "regime_history.anchor_start_date"
-    )
-    calendar_list = list(trading_calendar) if trading_calendar is not None else None
-    calendar_set = set(calendar_list) if calendar_list is not None else None
-    if calendar_set is not None and anchor not in calendar_set:
-        raise ValueError(
-            f"regime_history.anchor_start_date {anchor} is not a BS-01 trading day"
-        )
-
-    raw_initial = payload.get("initial_regimes")
-    if not isinstance(raw_initial, Mapping) or not raw_initial:
-        raise ValueError(f"Missing or invalid 'initial_regimes' object in {path}")
-
-    initial: dict[str, str] = {}
-    for raw_symbol, raw_regime in raw_initial.items():
-        if not isinstance(raw_symbol, str) or not raw_symbol.strip():
-            raise ValueError(f"Invalid symbol key in regime_history.initial_regimes: {raw_symbol!r}")
-        symbol = raw_symbol.strip()
-        if symbol in initial:
-            raise ValueError(f"Duplicate initial regime symbol {symbol!r} in {path}")
-        initial[symbol] = _normalized_regime(
-            raw_regime, f"regime_history.initial_regimes[{symbol}]"
-        )
-
-    raw_records = payload.get("records")
-    if not isinstance(raw_records, list):
-        raise ValueError(f"Missing or invalid 'records' list in {path}")
-    records_by_symbol: dict[str, list[dict[str, Any]]] = {
-        symbol: [] for symbol in initial
-    }
-    seen: set[tuple[str, str]] = set()
-    seen_ids: set[str] = set()
-    for idx, raw_record in enumerate(raw_records):
-        label = f"regime_history.records[{idx}]"
-        if not isinstance(raw_record, Mapping):
-            raise ValueError(f"{label} must be an object in {path}")
-        raw_symbol = raw_record.get("symbol")
-        if not isinstance(raw_symbol, str) or not raw_symbol.strip():
-            raise ValueError(f"{label}.symbol is invalid in {path}")
-        symbol = raw_symbol.strip()
-        if symbol not in initial:
-            raise ValueError(
-                f"{label} symbol {symbol!r} has no initial regime"
-            )
-
-        record_id = raw_record.get("record_id")
-        if record_id is not None:
-            if not isinstance(record_id, str) or not record_id.strip():
-                raise ValueError(f"{label}.record_id must be a non-empty string")
-            record_id = record_id.strip()
-            if record_id in seen_ids:
-                raise ValueError(f"Duplicate regime record_id {record_id!r} in {path}")
-            seen_ids.add(record_id)
-
-        decision_date = _normalize_iso_date(
-            raw_record.get("decision_date"),
-            f"{label}.decision_date",
-        )
-        effective_date = _normalize_iso_date(
-            raw_record.get("effective_date"),
-            f"{label}.effective_date",
-        )
-        if decision_date < anchor:
-            raise ValueError(
-                f"{label} decision_date {decision_date} precedes anchor {anchor}"
-            )
-        if effective_date <= decision_date:
-            raise ValueError(
-                f"{label} effective_date {effective_date} must strictly follow decision_date {decision_date}"
-            )
-        if calendar_list is not None and calendar_set is not None:
-            if decision_date not in calendar_set:
-                raise ValueError(
-                    f"{label} decision_date {decision_date} is not a BS-01 trading day"
-                )
-            next_idx = bisect_right(calendar_list, decision_date)
-            if next_idx >= len(calendar_list):
-                raise ValueError(
-                    f"BS-01 calendar lacks T+1 trading day after {decision_date} for {label}"
-                )
-            expected_effective = calendar_list[next_idx]
-            if effective_date != expected_effective:
-                raise ValueError(
-                    f"{label} effective_date {effective_date} must strictly equal BS-01 T+1 "
-                    f"{expected_effective} (not calendar +1 day)"
-                )
-
-        if (symbol, effective_date) in seen:
-            raise ValueError(
-                f"Duplicate regime effective_date {effective_date} for {symbol} in {path}"
-            )
-        seen.add((symbol, effective_date))
-
-        raw_prev_regime = str(raw_record.get("prev_regime") or "").strip()
-        raw_new_regime = str(raw_record.get("new_regime") or "").strip()
-        prev_regime = _normalized_regime(
-            raw_record.get("prev_regime"),
-            f"{label}.prev_regime",
-        )
-        new_regime = _normalized_regime(
-            raw_record.get("new_regime"),
-            f"{label}.new_regime",
-        )
-
-        record_type = raw_record.get("record_type")
-        if not isinstance(record_type, str) or record_type not in REGIME_RECORD_TYPES:
-            raise ValueError(
-                f"{label}.record_type must be one of {sorted(REGIME_RECORD_TYPES)}, got {record_type!r}"
-            )
-        if "recorded_at" not in raw_record:
-            raise ValueError(f"{label} missing required field 'recorded_at'")
-        raw_recorded_at = raw_record.get("recorded_at")
-        raw_boundary = raw_record.get("time_evidence_boundary")
-        if record_type == "LIVE":
-            normalized_recorded_at: str | None = _validate_live_recorded_at(
-                raw_recorded_at, decision_date, effective_date, label
-            )
-            if raw_boundary is not None and (not isinstance(raw_boundary, str) or not raw_boundary.strip()):
-                raise ValueError(f"{label}.time_evidence_boundary must be non-empty if provided")
-            _verify_live_pre_market_proof(
-                raw_record,
-                regime_path=path,
-                symbol=symbol,
-                decision_date=decision_date,
-                effective_date=effective_date,
-                recorded_cst_iso=normalized_recorded_at,
-                label=label,
-            )
-        else:
-            if raw_recorded_at is None:
-                if not isinstance(raw_boundary, str) or not raw_boundary.strip():
-                    raise ValueError(
-                        f"{label} BACKFILL record with recorded_at=null requires non-empty time_evidence_boundary"
-                    )
-                normalized_recorded_at = None
-            else:
-                normalized_recorded_at = _parse_tz_aware_iso_datetime(
-                    raw_recorded_at, f"{label}.recorded_at"
-                ).isoformat()
-                if raw_boundary is not None and (not isinstance(raw_boundary, str) or not raw_boundary.strip()):
-                    raise ValueError(f"{label}.time_evidence_boundary must be non-empty if provided")
-
-        records_by_symbol[symbol].append(
-            {
-                "record_id": record_id or "",
-                "decision_date": decision_date,
-                "effective_date": effective_date,
-                "prev_regime": prev_regime,
-                "regime": new_regime,
-                "raw_prev_regime": raw_prev_regime,
-                "raw_new_regime": raw_new_regime,
-                "record_type": record_type,
-                "recorded_at": normalized_recorded_at,
-                "time_evidence_boundary": raw_boundary.strip() if isinstance(raw_boundary, str) else None,
-                "has_trigger_alerts": "trigger_alerts" in raw_record,
-                "trigger_alerts": list(raw_record["trigger_alerts"]) if isinstance(raw_record.get("trigger_alerts"), list) else raw_record.get("trigger_alerts"),
-                "card_path": raw_record.get("card_path"),
-                "decision_ref": raw_record.get("decision_ref"),
-                "pre_market_proof": raw_record.get("pre_market_proof"),
-                "raw_record": json.loads(json.dumps(dict(raw_record), ensure_ascii=False)),
-            }
-        )
-
-    for symbol, records in records_by_symbol.items():
-        records.sort(key=lambda record: (record["effective_date"], record["decision_date"], record["record_id"]))
-        expected_prev = initial[symbol]
-        for rec in records:
-            if rec["prev_regime"] != expected_prev:
-                raise ValueError(
-                    f"regime_history {symbol} effective_date={rec['effective_date']} "
-                    f"prev_regime {rec['prev_regime']!r} breaks chain from {expected_prev!r}"
-                )
-            expected_prev = rec["regime"]
-    return RegimeHistory(
-        schema_version=schema_version,
-        anchor_start_date=anchor,
-        initial_regimes=initial,
-        records_by_symbol=records_by_symbol,
-        source_path=path.resolve(),
-    )
 
 
 def _read_trade_calendar(
@@ -1689,216 +890,115 @@ def build_forward_adjusted_daily(
     return adj_df
 
 
-def load_market_bundle(config: Mapping[str, Any] | str | Path) -> MarketBundle:
-    """Load configured data and align it to the authoritative BS-01 calendar."""
+@dataclass(frozen=True)
+class MarketBundle:
+    """Read-only market data for one tracked symbol plus the benchmark."""
+
+    config: dict[str, Any]
+    benchmark: str
+    symbol: str
+    symbols: list[str]
+    bars: dict[str, pd.DataFrame]
+    adjusted_bars: dict[str, pd.DataFrame]
+    dividends: dict[str, dict[str, float]]
+    splits: dict[str, list[dict[str, Any]]]
+    regime_history: RegimeHistory
+    authoritative_trading_dates: list[str]
+    metadata: dict[str, Any]
+
+
+def load_market_bundle(
+    config: Mapping[str, Any] | str | Path,
+    symbol: str,
+) -> MarketBundle:
+    """Load configured data for one tracked symbol and the benchmark, aligned to BS-01."""
     resolved_config = (
         load_sim_config(config)
         if isinstance(config, (str, Path))
         else _validate_sim_config(config, "config")
     )
 
-    benchmark = resolved_config["universe"]["benchmark"].strip()
-    sectors = [sym.strip() for sym in resolved_config["universe"]["sectors"]]
-    symbols = [benchmark, *sectors]
-    if len(set(symbols)) != len(symbols):
-        raise ValueError(f"Duplicate symbols detected in universe: {symbols}")
+    benchmark = resolved_config["benchmark"]
+    if symbol == benchmark:
+        raise ValueError(f"Tracked symbol {symbol} must differ from the benchmark")
+    symbols = [benchmark, symbol]
 
     upstream = resolved_config["upstream_paths"]
     tdx_daily_dir = Path(upstream["tdx_daily_dir"])
-    watchlist_file = Path(upstream["watchlist_file"])
     ledger_file = Path(upstream["corporate_actions_ledger_file"])
     calendar_dir = Path(upstream["trade_calendar_dir"])
     regime_history_file = Path(upstream["regime_history_file"])
 
-    watchlist = load_watchlist(watchlist_file)
-    missing_watchlist = [sym for sym in symbols if sym not in watchlist]
-    if missing_watchlist:
-        raise ValueError(
-            f"Universe symbol(s) missing from watchlist ({watchlist_file}): "
-            f"{missing_watchlist}"
-        )
-
     ledger = load_corporate_actions_ledger(ledger_file)
-    missing_dividends = [
-        sym for sym in symbols if sym not in ledger.cash_dividends_by_symbol
-    ]
-    missing_splits = [sym for sym in symbols if sym not in ledger.splits_by_symbol]
-    if missing_dividends or missing_splits:
+    missing = [sym for sym in symbols if sym not in ledger.cash_dividends_by_symbol]
+    if missing:
         raise ValueError(
-            "Corporate-actions ledger does not cover the configured universe: "
-            f"missing dividends={missing_dividends}, missing splits={missing_splits}"
+            f"Corporate-actions ledger does not cover {symbols}: missing dividends={missing}"
         )
 
     dividends: dict[str, dict[str, float]] = {}
     splits: dict[str, list[dict[str, Any]]] = {}
-    for symbol in symbols:
+    for sym in symbols:
         cash_by_date: dict[str, float] = {}
-        for event in ledger.cash_dividends_by_symbol[symbol]:
+        for event in ledger.cash_dividends_by_symbol[sym]:
             ex_date = event["ex_date"]
             cash_by_date[ex_date] = cash_by_date.get(ex_date, 0.0) + float(
                 event["cash_per_unit"]
             )
-        dividends[symbol] = dict(sorted(cash_by_date.items()))
-        splits[symbol] = [dict(event) for event in ledger.splits_by_symbol[symbol]]
-        # Keep the pre-2t03 engine's watchlist shape while making the ledger the
-        # sole authoritative source of split events.
-        watchlist[symbol] = dict(watchlist[symbol])
-        watchlist[symbol]["split_events"] = [dict(event) for event in splits[symbol]]
+        dividends[sym] = dict(sorted(cash_by_date.items()))
+        splits[sym] = [dict(event) for event in ledger.splits_by_symbol[sym]]
 
     bars: dict[str, pd.DataFrame] = {
         sym: load_tdx_daily(tdx_daily_dir, sym) for sym in symbols
     }
     end_dates = {sym: str(df["date"].iloc[-1]) for sym, df in bars.items()}
-    start_dates = {sym: str(df["date"].iloc[0]) for sym, df in bars.items()}
-    common_start_date = max(start_dates.values())
-    common_end_date = min(end_dates.values())
     latest_end_date = max(end_dates.values())
-    if common_start_date > common_end_date:
-        raise ValueError(
-            "Configured symbols have no synchronized date interval: "
-            f"{common_start_date}..{common_end_date}"
-        )
+    data_end_date = min(end_dates.values())
 
-    all_calendar_dates, calendar_file, all_calendar_rows = _read_trade_calendar(
-        calendar_dir, start_date=common_start_date, end_date=latest_end_date
-    )
-    regime_history = load_regime_history(
-        regime_history_file, trading_calendar=all_calendar_dates
-    )
-    missing_regimes = [sym for sym in sectors if sym not in regime_history.initial_regimes]
-    if missing_regimes:
-        raise ValueError(
-            f"Regime history is missing initial routes for configured sectors: "
-            f"{missing_regimes} ({regime_history_file})"
-        )
+    regime_history = load_regime_history(regime_history_file)
+
+    all_calendar_dates, calendar_file, all_calendar_rows = _read_trade_calendar(calendar_dir)
     trading_calendar = [
-        dt for dt in all_calendar_dates if common_start_date <= dt <= latest_end_date
+        dt for dt in all_calendar_dates if dt <= latest_end_date
     ]
     if not trading_calendar:
-        raise ValueError(
-            f"No BS-01 trading dates cover {common_start_date}..{latest_end_date}"
-        )
-    calendar_set = set(all_calendar_dates)
-    for symbol, frame in bars.items():
-        off_calendar = sorted(set(frame["date"].tolist()) - calendar_set)
-        if off_calendar:
-            raise ValueError(
-                f"{symbol} TDX rows contain dates absent from the BS-01 calendar: "
-                f"{off_calendar[:5]}"
-            )
-
-    common_trading_dates = [
-        dt for dt in trading_calendar if dt <= common_end_date
-    ]
-    authoritative_trading_dates = trading_calendar
-    date_sets = {sym: set(df["date"].tolist()) for sym, df in bars.items()}
-
-    lag_warnings: list[dict[str, Any]] = []
-    lagged_dates_by_symbol: dict[str, list[str]] = {}
-    for symbol in symbols:
-        sym_end = end_dates[symbol]
-        lagged_dates = [
-            dt for dt in authoritative_trading_dates if sym_end < dt <= latest_end_date
-        ]
-        lagged_dates_by_symbol[symbol] = lagged_dates
-        if sym_end < latest_end_date:
-            lag_warnings.append(
-                {
-                    "symbol": symbol,
-                    "symbol_end_date": sym_end,
-                    "latest_end_date": latest_end_date,
-                    "lag_trading_days": len(lagged_dates),
-                    "message": (
-                        f"{symbol} latest CSV date {sym_end} lags behind "
-                        f"{latest_end_date} by {len(lagged_dates)} BS-01 trading day(s)"
-                    ),
-                }
-            )
-
-    suspension_dates_by_symbol = {
-        symbol: [
-            dt for dt in common_trading_dates if dt not in date_sets[symbol]
-        ]
-        for symbol in symbols
-    }
-    suspension_dates_by_symbol = {
-        symbol: dates
-        for symbol, dates in suspension_dates_by_symbol.items()
-        if dates
-    }
-    missing_trading_dates = {
-        symbol: [dt for dt in common_trading_dates if dt not in date_sets[symbol]]
-        for symbol in symbols
-    }
-    missing_trading_dates = {
-        symbol: dates for symbol, dates in missing_trading_dates.items() if dates
-    }
+        raise ValueError("No BS-01 trading dates are covered by the loaded market data")
 
     adjusted_bars: dict[str, pd.DataFrame] = {
-        symbol: build_forward_adjusted_daily(
-            bars[symbol],
-            split_events=splits[symbol],
-            dividend_events=dividends[symbol],
-            cutoff_date=common_end_date,
+        sym: build_forward_adjusted_daily(
+            bars[sym],
+            split_events=splits[sym],
+            dividend_events=dividends[sym],
+            cutoff_date=data_end_date,
         )
-        for symbol in symbols
-    }
-
-    source_files = {
-        sym: str(bars[sym].attrs.get("source_csv", "")) for sym in symbols
-    }
-    symbol_stats: dict[str, dict[str, Any]] = {
-        sym: {
-            "row_count": len(bars[sym]),
-            "start_date": start_dates[sym],
-            "end_date": end_dates[sym],
-            "latest_csv": Path(source_files[sym]).name if source_files[sym] else "",
-            "current_regime": watchlist[sym]["current_regime"],
-            "split_event_count": len(splits[sym]),
-            "dividend_event_count": len(ledger.cash_dividends_by_symbol[sym]),
-            "suspension_dates": suspension_dates_by_symbol.get(sym, []),
-            "lagged_dates": lagged_dates_by_symbol[sym],
-        }
         for sym in symbols
     }
+
     metadata: dict[str, Any] = {
-        "common_start_date": common_start_date,
-        "common_end_date": common_end_date,
         "latest_end_date": latest_end_date,
-        "common_trading_day_count": len(common_trading_dates),
-        "authoritative_trading_day_count": len(authoritative_trading_dates),
-        "lag_warnings": lag_warnings,
-        "suspension_dates_by_symbol": suspension_dates_by_symbol,
-        "lagged_dates_by_symbol": lagged_dates_by_symbol,
-        "missing_trading_dates": missing_trading_dates,
-        "missing_benchmark_dates": missing_trading_dates.get(benchmark, []),
+        "data_end_date": data_end_date,
+        "end_dates": end_dates,
         "calendar_file": str(calendar_file),
         "calendar_start_date": all_calendar_rows[0],
         "calendar_end_date": all_calendar_rows[-1],
         "corporate_actions_as_of": ledger.as_of,
         "unverified_corporate_action_events": [dict(event) for event in ledger.unverified_events],
-        "regime_history_anchor_start_date": regime_history.anchor_start_date,
-        "backfill_replay_window": resolved_config.get("backfill_replay_window"),
-        "forward_eval_start_date": resolved_config.get("forward_eval_start_date"),
-        "source_files": source_files,
-        "symbol_stats": symbol_stats,
+        "regime_history_file": str(regime_history_file),
+        "source_files": {
+            sym: str(bars[sym].attrs.get("source_csv", "")) for sym in symbols
+        },
     }
 
     return MarketBundle(
         config=resolved_config,
         benchmark=benchmark,
-        sectors=sectors,
+        symbol=symbol,
         symbols=symbols,
         bars=bars,
         adjusted_bars=adjusted_bars,
-        watchlist=watchlist,
         dividends=dividends,
         splits=splits,
         regime_history=regime_history,
-        common_end_date=common_end_date,
-        common_trading_dates=common_trading_dates,
-        authoritative_trading_dates=authoritative_trading_dates,
-        suspension_dates_by_symbol=suspension_dates_by_symbol,
-        lagged_dates_by_symbol=lagged_dates_by_symbol,
+        authoritative_trading_dates=trading_calendar,
         metadata=metadata,
     )

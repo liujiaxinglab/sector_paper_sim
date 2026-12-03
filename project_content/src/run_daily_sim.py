@@ -1,12 +1,18 @@
-"""Run or resume the daily simulation against local, read-only market data."""
+"""Unified daily entry: loop active symbols, account each independently (V4).
+
+运行底线（V4 保留）：同日不重复记账；交易日北京时间 15:30 后才正式推进当日；
+目标日真实日线齐备（缺数据停止该标的记账，不以旧价格推进）；分红拆股准确
+（公司行为台账门禁保留）。退出/恢复/改本金按轮归档 archive_dir/rounds/<ticker>/，
+不造卖单、不倒改历史；组合资金增减不算盈亏。
+"""
 
 from __future__ import annotations
 
 import argparse
-import csv
-from datetime import date
 import json
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+import shutil
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -16,526 +22,387 @@ if not __package__:
 
 from src.data_loader import (
     DEFAULT_SIM_CONFIG_PATH,
-    MarketBundle,
     assess_corporate_actions_gate,
     load_market_bundle,
+    load_sim_config,
+    load_symbol_config,
     load_trade_calendar,
+    load_watchlist,
 )
 from src.engine import ACCOUNT_IDS, ENGINE_SCHEMA_VERSION, SimulationEngine
-from src.experiment_manifest import (
-    build_daily_input_manifest,
-    build_experiment_manifest,
-    canonical_json_bytes,
-    daily_input_manifest_path,
-    input_manifest_chain_sha256,
-    manifest_sha256,
-    sha256_bytes,
-    validate_resume_manifest,
-)
+from src.portfolio_summary import build_and_save_summary
 from src.reporter import (
     NAV_CSV_COLUMNS,
     TRADES_CSV_COLUMNS,
     build_daily_report,
     export_nav_daily_csv,
     export_trades_csv,
-    load_json_file,
     load_state_json,
     nav_rows,
     read_csv_rows,
-    render_csv,
     save_daily_snapshot,
     save_json_file,
     save_latest_report,
     save_state_json,
-    snapshot_path,
-    valuation_markers,
 )
 
-DEFAULT_OUTPUT_DIR = DEFAULT_SIM_CONFIG_PATH.parents[1] / "output"
+CHINA_TZ = timezone(timedelta(hours=8))
+FORMAL_ADVANCE_TIME = time(15, 30)
+
+SYMBOL_CONFIG_ORDER = (
+    "ticker", "start_date", "initial_capital", "commission_rate",
+    "min_commission", "stamp_duty_rate", "lot_size", "dividend_reinvest",
+)
 
 
-def _iso_date(value: str) -> str:
-    try:
-        parsed = date.fromisoformat(value)
-        if parsed.isoformat() == value:
-            return value
-    except ValueError:
-        pass
-    raise ValueError(f"--as-of requires a valid YYYY-MM-DD date, got {value!r}")
+def _beijing_now() -> datetime:
+    return datetime.now(tz=CHINA_TZ)
 
 
-def _lag_warnings(bundle: MarketBundle, last_session: str) -> list[str]:
-    if last_session <= bundle.metadata["latest_end_date"]:
-        return [warning["message"] for warning in bundle.lag_warnings]
-    return [
-        f"{symbol} latest CSV date {stats['end_date']} lags behind requested BS-01 date {last_session}"
-        for symbol, stats in sorted(bundle.metadata["symbol_stats"].items())
-        if stats["end_date"] < last_session
-    ]
+def resolve_target_date(
+    as_of: str | None, trading_dates: Sequence[str], now: datetime,
+) -> str:
+    """Pick the latest accounting date; today advances only after Beijing 15:30."""
+    today = now.date().isoformat()
+    if as_of is not None:
+        try:
+            parsed = date.fromisoformat(as_of)
+            if parsed.isoformat() != as_of:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(f"--as-of requires a valid YYYY-MM-DD date, got {as_of!r}") from exc
+        candidates = [day for day in trading_dates if day <= as_of]
+        if not candidates:
+            raise ValueError(f"--as-of {as_of} precedes the loaded BS-01 calendar")
+        return candidates[-1]
+    candidates = [day for day in trading_dates if day <= today]
+    if not candidates:
+        raise ValueError("BS-01 calendar has no trading day on or before today")
+    if candidates[-1] == today and now.time() < FORMAL_ADVANCE_TIME:
+        # 交易日北京时间 15:30 后才正式推进当日。
+        candidates = candidates[:-1]
+        if not candidates:
+            raise ValueError("BS-01 calendar has no completed trading day before today")
+    return candidates[-1]
 
 
-def _committed_ledgers(
-    output_dir: Path, state: dict[str, Any], dates: Sequence[str],
-) -> tuple[list[dict[str, str]], list[dict[str, str]], bool]:
-    """Read the published prefix, discarding rows added before an interrupted checkpoint write."""
-    through = state["last_processed_date"]
-    stored_nav = read_csv_rows(output_dir / "nav_daily.csv", NAV_CSV_COLUMNS)
-    stored_trades = read_csv_rows(output_dir / "trades.csv", TRADES_CSV_COLUMNS)
-    nav = {
-        (row["date"], row["account"]): row
-        for row in stored_nav if row["date"] <= through
-    }
-    trades = {
-        (row["date"], row["account"], int(row["trade_id"])): row
-        for row in stored_trades if row["date"] <= through
-    }
-    committed_dates = {day for day in dates if day <= through}
-    expected_nav = {(day, account) for day in committed_dates for account in ACCOUNT_IDS}
-    error = ValueError("CSV ledger does not match state.json. Rebuild with --from-scratch.")
-    if set(nav) != expected_nav:
-        raise error
-
-    ids = {account: [] for account in ACCOUNT_IDS}
-    for trade_date, account, trade_id in trades:
-        if account not in ids or trade_date not in committed_dates:
-            raise error
-        ids[account].append(trade_id)
-    for account, trade_ids in ids.items():
-        saved = state["accounts"][account]
-        if sorted(trade_ids) != list(range(1, saved["next_trade_id"])):
-            raise error
-        latest = nav[through, account]
-        for key in ("cash", "equity", "nav", "peak_equity", "max_drawdown"):
-            if float(latest[key]) != saved[key]:
-                raise error
-
-    needs_refresh = len(nav) != len(stored_nav) or len(trades) != len(stored_trades)
-    return list(nav.values()), list(trades.values()), needs_refresh
-
-
-def _json_text(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-
-
-def _has_simulation_artifacts(output_dir: Path) -> bool:
+def _round_artifacts_exist(symbol_dir: Path) -> bool:
     return any(
-        (output_dir / name).exists()
-        for name in (
-            "state.json", "nav_daily.csv", "trades.csv", "nav_latest.md",
-            "experiment_manifest.json",
-        )
-    ) or any((output_dir / "history").glob("nav_????????.md")) or any(
-        (output_dir / "daily_inputs").glob("inputs_????????.json")
-    )
+        (symbol_dir / name).is_file()
+        for name in ("state.json", "nav_daily.csv", "trades.csv", "nav_latest.md")
+    ) or any((symbol_dir / "history").glob("nav_????????.md"))
 
 
-def _check_existing_text(path: Path, expected: str, *, description: str) -> None:
-    if path.is_file() and path.read_text(encoding="utf-8") != expected:
-        raise ValueError(
-            f"{description} conflicts with the existing immutable experiment at {path}; "
-            "use an archived or new output directory"
-        )
+def archive_round(output_dir: Path, archive_dir: Path, ticker: str) -> Path | None:
+    """Move output_dir/<ticker>/ into archive_dir/rounds/<ticker>/<start>_<end>[_seq]/."""
+    source = output_dir / ticker
+    if not source.is_dir() or not _round_artifacts_exist(source):
+        return None
+    state_path = source / "state.json"
+    if state_path.is_file():
+        state = load_state_json(state_path)
+        start = str(state.get("start_date") or "unknown")
+        end = str(state.get("last_processed_date") or start)
+    else:
+        start = end = "unknown"
+    rounds_dir = archive_dir / "rounds" / ticker
+    rounds_dir.mkdir(parents=True, exist_ok=True)
+    base = f"{start}_{end}"
+    destination = rounds_dir / base
+    sequence = 2
+    while destination.exists():
+        destination = rounds_dir / f"{base}-{sequence}"
+        sequence += 1
+    shutil.move(str(source), str(destination))
+    return destination
 
 
-def _check_state_matches(path: Path, expected: Mapping[str, Any]) -> None:
+def _reset_symbol_start_date(configs_dir: Path, ticker: str) -> None:
+    """Exit/capital-change bookkeeping: the next activation starts a fresh round."""
+    path = configs_dir / f"{ticker}.json"
     if not path.is_file():
         return
-    actual = load_state_json(path)
-    expected_state = json.loads(json.dumps(expected, allow_nan=False))
-    identity_fields = (
-        "experiment_id", "experiment_manifest_sha256",
-        "daily_input_manifest_chain_sha256",
-    )
-    if not any(field in actual for field in identity_fields):
-        # A legacy checkpoint may be adopted only after its full replay matches.
-        for field in identity_fields:
-            expected_state.pop(field, None)
-    if actual != expected_state:
-        changed = [
-            key for key in sorted(set(actual) | set(expected_state))
-            if actual.get(key) != expected_state.get(key)
-        ]
-        raise ValueError(
-            f"Full rebuild conflicts with existing state fields {changed}; "
-            f"existing state was preserved at {path}; "
-            "use an archived or new output directory"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("start_date") is None:
+        return
+    payload["start_date"] = None
+    save_json_file(payload, path)
+
+
+def ensure_symbol_config(
+    configs_dir: Path, ticker: str, defaults: Mapping[str, Any], *, dry_run: bool,
+) -> dict[str, Any]:
+    """Load the per-symbol config, auto-creating it from shared defaults when missing."""
+    path = configs_dir / f"{ticker}.json"
+    config = load_symbol_config(configs_dir, ticker, defaults)
+    if not path.is_file() and not dry_run:
+        save_json_file(
+            {key: config[key] for key in SYMBOL_CONFIG_ORDER}, path
         )
+    return config
 
 
-def _validate_committed_input_manifests(
-    output_dir: Path,
-    state: Mapping[str, Any],
-    dates: Sequence[str],
-    manifest: Mapping[str, Any],
-) -> dict[str, dict[str, Any]]:
-    through = str(state["last_processed_date"])
-    committed_dates = [day for day in dates if day <= through]
-    loaded: dict[str, dict[str, Any]] = {}
-    for trade_date in committed_dates:
-        path = daily_input_manifest_path(output_dir, trade_date)
-        if not path.is_file():
-            raise ValueError(
-                f"Committed day {trade_date} has no daily input manifest at {path}; "
-                "run a full comparison in a new output directory"
-            )
-        daily = load_json_file(path)
-        if (
-            daily.get("experiment_id") != manifest.get("experiment_id")
-            or daily.get("trade_date") != trade_date
-            or daily.get("run_date") != trade_date
-        ):
-            raise ValueError(f"Daily input manifest identity mismatch for {trade_date}: {path}")
-        loaded[trade_date] = daily
-        if trade_date == manifest.get("simulation_start_date"):
-            input_hash = sha256_bytes(canonical_json_bytes(daily.get("inputs", {})))
-            expected_hash = manifest.get("initialization_input_version", {}).get("sha256")
-            if input_hash != expected_hash:
+def _committed_rows(output_dir: Path, state: Mapping[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Read published ledger rows through the checkpoint and verify the frontier matches state."""
+    through = state.get("last_processed_date")
+    if through is None:
+        return [], []
+    stored_nav = read_csv_rows(output_dir / "nav_daily.csv", NAV_CSV_COLUMNS)
+    stored_trades = read_csv_rows(output_dir / "trades.csv", TRADES_CSV_COLUMNS)
+    nav = [row for row in stored_nav if row["date"] <= through]
+    trades = [row for row in stored_trades if row["date"] <= through]
+    if len(nav) < len(ACCOUNT_IDS):
+        raise ValueError(
+            f"nav_daily.csv does not cover checkpoint date {through}; "
+            "归档旧轮或使用 --from-scratch 重放"
+        )
+    frontier = {row["account"]: row for row in nav if row["date"] == through}
+    if set(frontier) != set(ACCOUNT_IDS):
+        raise ValueError(
+            f"nav_daily.csv is missing account rows for checkpoint date {through}"
+        )
+    for account_id, row in frontier.items():
+        saved = state["accounts"][account_id]
+        for key in ("cash", "equity", "nav", "peak_equity", "max_drawdown"):
+            if float(row[key]) != saved[key]:
                 raise ValueError(
-                    "The first daily input manifest does not match the experiment initialization inputs"
+                    f"nav_daily.csv frontier disagrees with state.json for {account_id} "
+                    f"on {through}; 归档旧轮或使用 --from-scratch 重放"
                 )
-    expected_chain = input_manifest_chain_sha256(loaded)
-    if state.get("daily_input_manifest_chain_sha256") != expected_chain:
-        raise ValueError(
-            "Committed daily input manifest chain does not match state.json; "
-            "refusing to continue with a mixed or edited experiment history."
-        )
-    committed_snapshot = snapshot_path(output_dir, through)
-    latest_report = output_dir / "nav_latest.md"
-    if not committed_snapshot.is_file() or not latest_report.is_file():
-        raise ValueError(f"Committed NAV report or history snapshot is missing for {through}")
-    latest_bytes = latest_report.read_bytes()
-    uncommitted_reports = [
-        snapshot_path(output_dir, day)
-        for day in dates
-        if day > through and snapshot_path(output_dir, day).is_file()
-    ]
-    if (
-        committed_snapshot.read_bytes() != latest_bytes
-        and not any(path.read_bytes() == latest_bytes for path in uncommitted_reports)
-    ):
-        raise ValueError(
-            "nav_latest.md does not match the committed snapshot or a recoverable later "
-            f"snapshot for {through}"
-        )
-    return loaded
+    return nav, trades
 
 
-def _compute_forward_excess_returns(
-    all_nav_rows: Sequence[Mapping[str, Any]],
+def _write_round_outputs(
+    symbol_dir: Path,
+    engine: SimulationEngine,
+    previous_nav: list[dict[str, str]],
+    previous_trades: list[dict[str, str]],
     *,
-    start_date: str,
-    last_processed_date: str | None,
-    forward_eval_start_date: str | None,
-    regime_history: Any,
-) -> dict[str, float]:
-    """Compute forward-only A vs B1/B2/C/D excess returns excluding BACKFILL-contaminated periods."""
-    if not forward_eval_start_date or not last_processed_date or last_processed_date < forward_eval_start_date:
-        return {}
-    if any(
-        rec.get("record_type") == "BACKFILL" and rec["effective_date"] >= forward_eval_start_date
-        for rec in regime_history.all_records()
-        if rec["effective_date"] <= last_processed_date
-    ):
-        return {}
+    symbol_name: str,
+) -> None:
+    days = engine.daily_results
+    first_day_number = engine.trading_days_processed - len(days) + 1
+    for number, day in enumerate(days, first_day_number):
+        report = build_daily_report(
+            day, symbol=engine.symbol, symbol_name=symbol_name,
+            start_date=engine.start_date, trading_days=number,
+        )
+        save_daily_snapshot(symbol_dir, day["date"], report)
+        if day is days[-1]:
+            save_latest_report(symbol_dir, report)
+    export_trades_csv(
+        (trade for day in days for trade in day["trades"]),
+        symbol_dir / "trades.csv", previous_rows=previous_trades,
+    )
+    export_nav_daily_csv(
+        (row for day in days for row in nav_rows(day)),
+        symbol_dir / "nav_daily.csv", previous_rows=previous_nav,
+    )
+    # The checkpoint is published last.
+    save_state_json(engine.export_state(), symbol_dir / "state.json")
 
-    nav_by_date: dict[str, dict[str, float]] = {}
-    for row in all_nav_rows:
-        nav_by_date.setdefault(str(row["date"]), {})[str(row["account"])] = float(row["nav"])
-    if last_processed_date not in nav_by_date:
-        return {}
 
-    if forward_eval_start_date == start_date:
-        baseline_nav = {account: 1.0 for account in ACCOUNT_IDS}
+def run_symbol_round(
+    config: Mapping[str, Any],
+    ticker: str,
+    target: str,
+    now: datetime,
+    *,
+    dry_run: bool,
+    from_scratch: bool,
+) -> dict[str, Any]:
+    """Account one active symbol through ``target``; missing data stops its ledger."""
+    defaults = config["account_defaults"]
+    output_dir = Path(config["output_dir"])
+    symbol_dir = output_dir / ticker
+    state = None
+    if not from_scratch and (symbol_dir / "state.json").is_file():
+        state = load_state_json(symbol_dir / "state.json")
+
+    symbol_config = ensure_symbol_config(
+        Path(config["configs_dir"]), ticker, defaults, dry_run=dry_run
+    )
+    round_start: str | None = symbol_config.get("start_date")
+    if state is not None:
+        if state.get("schema_version") != ENGINE_SCHEMA_VERSION:
+            raise ValueError(
+                f"{ticker}: state.json schema {state.get('schema_version')!r} is not "
+                f"{ENGINE_SCHEMA_VERSION}; 归档旧轮后重建"
+            )
+        saved_capital = float(state["initial_capital"])
+        if abs(saved_capital - float(symbol_config["initial_capital"])) > 1e-9:
+            # 改本金：旧轮按最后记账资产冻结归档，新轮另起，不算盈亏。
+            state = None
+            round_start = None
+            if not dry_run:
+                destination = archive_round(output_dir, Path(config["archive_dir"]), ticker)
+                _reset_symbol_start_date(Path(config["configs_dir"]), ticker)
+                print(f"[改本金] {ticker} 旧轮已归档至 {destination}，新轮另起")
+        else:
+            round_start = str(state["start_date"])
+    elif round_start is None and _round_artifacts_exist(symbol_dir):
+        # 无检查点的残缺轮：视为旧轮归档后另起。
+        if not dry_run:
+            destination = archive_round(output_dir, Path(config["archive_dir"]), ticker)
+            print(f"[残缺轮] {ticker} 旧产物已归档至 {destination}")
+        round_start = None
+
+    bundle = load_market_bundle(config, ticker)
+    data_end = bundle.metadata["data_end_date"]
+    effective_end = min(target, data_end)
+
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"],
+        effective_end,
+        bundle.metadata.get("unverified_corporate_action_events", []),
+    )
+    if not gate["allowed"]:
+        return {
+            "ticker": ticker,
+            "status": "BLOCKED",
+            "reasons": gate["reasons"],
+            "effective_end": effective_end,
+        }
+
+    if round_start is None:
+        # 首次正式运行：取当前目标交易日作为本轮起算日并回写标的配置；
+        # 若该标的数据滞后于目标日，则从首个有数据的交易日起算，补齐后可续跑。
+        round_start = min(target, effective_end)
+        if not dry_run:
+            path = Path(config["configs_dir"]) / f"{ticker}.json"
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["start_date"] = round_start
+            save_json_file(payload, path)
+        symbol_config = {**symbol_config, "start_date": round_start}
+    if effective_end < round_start:
+        return {
+            "ticker": ticker,
+            "status": "NO_DATA",
+            "reason": f"行情截止 {data_end} 早于本轮起算日 {round_start}",
+            "effective_end": effective_end,
+        }
+
+    engine = SimulationEngine(
+        bundle, None if from_scratch else state,
+        start_date=round_start, symbol_config=symbol_config,
+    )
+    if state is not None and not from_scratch:
+        last = engine.last_processed_date
+        if last is not None and last >= effective_end:
+            return {
+                "ticker": ticker,
+                "status": "SKIPPED",
+                "reason": f"同日已完成（检查点 {last} >= 目标 {effective_end}）",
+                "last_processed_date": last,
+            }
+        previous_nav, previous_trades = _committed_rows(symbol_dir, state)
     else:
-        prior_dates = [day for day in sorted(nav_by_date) if day < forward_eval_start_date]
-        if not prior_dates:
-            return {}
-        baseline_nav = nav_by_date[prior_dates[-1]]
+        previous_nav, previous_trades = [], []
 
-    latest_nav = nav_by_date[last_processed_date]
-    forward_returns = {
-        account: latest_nav[account] / baseline_nav[account] - 1.0
-        for account in ACCOUNT_IDS
+    processed = engine.run(end_date=effective_end)
+    result = {
+        "ticker": ticker,
+        "status": "OK",
+        "round_start": round_start,
+        "last_processed_date": engine.last_processed_date,
+        "processed_dates": processed["processed_dates"],
+        "complete": engine.last_processed_date == target,
     }
-    return {
-        f"A_vs_{account}": forward_returns["A"] - forward_returns[account]
-        for account in ACCOUNT_IDS[1:]
-    }
+    if engine.last_processed_date < target:
+        result["lag_note"] = (
+            f"行情/台账截止 {engine.last_processed_date}，早于目标 {target}；"
+            "缺数据已停止该标的记账，未以旧价格推进"
+        )
+    if dry_run:
+        for day in engine.daily_results:
+            accounts = day["accounts"]
+            print(
+                f"[DRY-RUN] {ticker} {day['date']} | "
+                + " ".join(f"{k} NAV {accounts[k]['nav']:.6f}" for k in ACCOUNT_IDS)
+            )
+        return result
+    _write_round_outputs(
+        symbol_dir, engine, previous_nav, previous_trades, symbol_name=_symbol_name(config, ticker)
+    )
+    return result
+
+
+def _symbol_name(config: Mapping[str, Any], ticker: str) -> str:
+    watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
+    return str(watchlist["symbols"].get(ticker, {}).get("name") or "")
 
 
 def run_daily_sim(
     *,
     config_path: str | Path = DEFAULT_SIM_CONFIG_PATH,
-    output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     as_of: str | None = None,
-    from_scratch: bool = False,
-    allow_lag: bool = False,
     dry_run: bool = False,
-    run_mode: str = "formal",
-    forward_eval_start_date: str | None = None,
+    from_scratch: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Load, replay and publish one daily run, or return the dry-run calculation."""
-    bundle = load_market_bundle(config_path)
-    start = bundle.config["start_date"]
-    cutoff = _iso_date(as_of) if as_of is not None else bundle.metadata["latest_end_date"]
-    if cutoff < start:
-        raise ValueError(f"--as-of {cutoff} precedes configured start_date {start}")
-    dates = load_trade_calendar(
-        bundle.config["upstream_paths"]["trade_calendar_dir"], start_date=start, end_date=cutoff
-    )
+    """Loop active watchlist symbols, account each round, then publish the portfolio ledger."""
+    now = now or _beijing_now()
+    config = load_sim_config(config_path)
+    watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
+    trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
+    target = resolve_target_date(as_of, trading_dates, now)
 
-    corporate_actions_gate = assess_corporate_actions_gate(
-        bundle.metadata["corporate_actions_as_of"],
-        dates[-1],
-        bundle.metadata.get("unverified_corporate_action_events", []),
-    )
-    if not corporate_actions_gate["allowed"]:
-        if dry_run:
-            print(
-                "[DRY-RUN][BLOCKED] "
-                + json.dumps(corporate_actions_gate, ensure_ascii=False, sort_keys=True)
-            )
-            return {
-                "status": "BLOCKED",
-                "corporate_actions_gate": corporate_actions_gate,
-                "dry_run": True,
-            }
-        details = "; ".join(corporate_actions_gate["reasons"])
-        raise ValueError(f"公司行为台账门禁阻断正式运行: {details}")
-
-    lag_warnings = _lag_warnings(bundle, dates[-1])
-    for warning in lag_warnings:
-        print(f"[行情滞后] {warning}", file=sys.stderr)
-    if lag_warnings and not allow_lag:
-        raise ValueError("行情滞后，推进已中止。--allow-lag 可显式放行。")
-
-    output_dir = Path(output_dir)
-    state_path = output_dir / "state.json"
-    manifest_path = output_dir / "experiment_manifest.json"
-    previous_state = None
-    previous_nav: list[dict[str, str]] = []
-    previous_trades: list[dict[str, str]] = []
-    committed_daily_inputs: dict[str, dict[str, Any]] = {}
-    refresh_ledgers = False
-    saved_manifest = load_json_file(manifest_path) if manifest_path.is_file() else None
-    candidate_manifest = build_experiment_manifest(
-        bundle, config_path=config_path, run_mode=run_mode
-    )
-
-    if not from_scratch:
-        if state_path.is_file() and saved_manifest is None:
-            raise ValueError(
-                "Existing state.json has no experiment_manifest.json. Resume is blocked; "
-                "use --from-scratch for a full result comparison or choose a new output directory."
-            )
-        if saved_manifest is not None and not state_path.is_file():
-            raise ValueError(
-                "experiment_manifest.json exists without state.json. Use --from-scratch "
-                "to verify and complete the interrupted full replay."
-            )
-        if saved_manifest is None and _has_simulation_artifacts(output_dir):
-            raise ValueError(
-                "Output contains legacy simulation files without an experiment manifest. "
-                "Use --from-scratch for a full result comparison or choose a new output directory."
-            )
-        if saved_manifest is not None:
-            validate_resume_manifest(saved_manifest, candidate_manifest)
-        if state_path.is_file():
-            previous_state = load_state_json(state_path)
-            if previous_state.get("schema_version") != ENGINE_SCHEMA_VERSION:
-                raise ValueError("Incompatible state.json schema_version. Rebuild with --from-scratch.")
-            if previous_state["last_processed_date"] > dates[-1]:
-                raise ValueError("--as-of precedes the checkpoint. Rebuild with --from-scratch to rewind.")
-            expected_manifest_hash = manifest_sha256(saved_manifest)
-            if (
-                previous_state.get("experiment_id") != saved_manifest.get("experiment_id")
-                or previous_state.get("experiment_manifest_sha256") != expected_manifest_hash
-            ):
-                raise ValueError(
-                    "state.json does not reference the saved experiment manifest; "
-                    "resume is blocked to avoid mixing experiment results."
-                )
-            committed_daily_inputs = _validate_committed_input_manifests(
-                output_dir, previous_state, dates, saved_manifest
-            )
-            previous_nav, previous_trades, refresh_ledgers = _committed_ledgers(
-                output_dir, previous_state, dates
-            )
-
-    if from_scratch and saved_manifest is not None and saved_manifest != candidate_manifest:
-        changed = [
-            key for key in sorted(set(saved_manifest) | set(candidate_manifest))
-            if saved_manifest.get(key) != candidate_manifest.get(key)
-        ]
-        raise ValueError(
-            "Full rebuild would change immutable experiment manifest fields "
-            f"{changed}; use an archived or new output directory."
-        )
-
-    manifest = saved_manifest if saved_manifest is not None else candidate_manifest
-    engine = SimulationEngine(
-        bundle,
-        previous_state,
-        trading_dates=dates,
-        run_mode=run_mode,
-        forward_eval_start_date=forward_eval_start_date,
-    )
-    summary = engine.run()
-    state = engine.export_state()
-    days = engine.daily_results
-    all_nav = [*previous_nav, *(row for day in days for row in nav_rows(day))]
-    forward_excess = _compute_forward_excess_returns(
-        all_nav,
-        start_date=start,
-        last_processed_date=engine.last_processed_date,
-        forward_eval_start_date=engine.forward_eval_start_date,
-        regime_history=bundle.regime_history,
-    )
-
-    experiment_hash = manifest_sha256(manifest)
-    state["experiment_id"] = manifest["experiment_id"]
-    state["experiment_manifest_sha256"] = experiment_hash
-    symbol_names = {symbol: bundle.watchlist[symbol]["name"] for symbol in engine.sectors}
-    first_day_number = engine.trading_days_processed - len(days) + 1
-    reports: dict[str, str] = {}
-    for number, day in enumerate(days, first_day_number):
-        reports[day["date"]] = build_daily_report(
-            day, start_date=start, trading_days=number, symbol_names=symbol_names
-        )
-
-    input_dates = dates if from_scratch else [day["date"] for day in days]
-    daily_inputs = {
-        day: build_daily_input_manifest(
-            bundle, trade_date=day, experiment_id=str(manifest["experiment_id"]),
-            run_mode=run_mode, allow_lag=allow_lag,
-            forward_eval_start_date=engine.forward_eval_start_date,
-        )
-        for day in input_dates
-    }
-    all_daily_inputs = {**committed_daily_inputs, **daily_inputs}
-    state["daily_input_manifest_chain_sha256"] = input_manifest_chain_sha256(
-        all_daily_inputs
-    )
-    nav_content = render_csv(
-        NAV_CSV_COLUMNS,
-        (row for day in days for row in nav_rows(day)),
-        previous_rows=previous_nav,
-        key=lambda row: (row["date"], row["account"]),
-    )
-    trades_content = render_csv(
-        TRADES_CSV_COLUMNS,
-        (trade for day in days for trade in day["trades"]),
-        previous_rows=previous_trades,
-        key=lambda trade: (trade["date"], trade["account"], int(trade["trade_id"])),
-    )
-    report_path = output_dir / "nav_latest.md"
-    latest_report: str | None = None
-    if days:
-        latest_report = reports[days[-1]["date"]]
-    elif refresh_ledgers or not report_path.is_file():
-        latest_report = snapshot_path(output_dir, engine.last_processed_date).read_text(
-            encoding="utf-8"
-        )
-
+    configs_dir = Path(config["configs_dir"])
+    output_dir = Path(config["output_dir"])
+    archive_dir = Path(config["archive_dir"])
     if not dry_run:
-        _check_existing_text(manifest_path, _json_text(manifest), description="Experiment manifest")
-        if from_scratch:
-            expected_snapshots = {
-                snapshot_path(output_dir, day): reports[day] for day in reports
-            }
-            existing_snapshots = set((output_dir / "history").glob("nav_????????.md"))
-            unexpected_snapshots = existing_snapshots - set(expected_snapshots)
-            if unexpected_snapshots:
-                names = sorted(path.name for path in unexpected_snapshots)
-                raise ValueError(
-                    f"Full rebuild conflicts with existing history snapshots {names}; "
-                    "use an archived or new output directory"
-                )
-            for path, content in expected_snapshots.items():
-                _check_existing_text(path, content, description="History snapshot")
+        configs_dir.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (archive_dir / "rounds").mkdir(parents=True, exist_ok=True)
 
-            expected_input_paths = {
-                daily_input_manifest_path(output_dir, day): _json_text(payload)
-                for day, payload in daily_inputs.items()
-            }
-            existing_inputs = set((output_dir / "daily_inputs").glob("inputs_????????.json"))
-            unexpected_inputs = existing_inputs - set(expected_input_paths)
-            if unexpected_inputs:
-                names = sorted(path.name for path in unexpected_inputs)
-                raise ValueError(
-                    f"Full rebuild conflicts with existing daily input manifests {names}; "
-                    "use an archived or new output directory"
-                )
-            for path, content in expected_input_paths.items():
-                _check_existing_text(path, content, description="Daily input manifest")
+        # 退出 active 的标的：按最后记账资产冻结归档，不造卖单，不倒改历史。
+        for existing in sorted(output_dir.iterdir()):
+            if existing.is_dir() and existing.name not in watchlist["active"]:
+                destination = archive_round(output_dir, archive_dir, existing.name)
+                if destination is not None:
+                    _reset_symbol_start_date(configs_dir, existing.name)
+                    print(f"[退出] {existing.name} 旧轮已归档至 {destination}")
 
-            _check_existing_text(output_dir / "nav_daily.csv", nav_content, description="NAV ledger")
-            _check_existing_text(output_dir / "trades.csv", trades_content, description="Trade ledger")
-            if latest_report is not None:
-                _check_existing_text(report_path, latest_report, description="Latest NAV report")
-            _check_state_matches(state_path, state)
-        else:
-            for day, payload in daily_inputs.items():
-                _check_existing_text(
-                    daily_input_manifest_path(output_dir, day), _json_text(payload),
-                    description="Daily input manifest",
+    results: list[dict[str, Any]] = []
+    for ticker in watchlist["active"]:
+        print(f"== {ticker} ==")
+        try:
+            results.append(
+                run_symbol_round(
+                    config, ticker, target, now, dry_run=dry_run, from_scratch=from_scratch
                 )
-            for day, report in reports.items():
-                _check_existing_text(
-                    snapshot_path(output_dir, day), report, description="History snapshot"
-                )
-
-        save_json_file(manifest, manifest_path, immutable=True)
-        for day, payload in daily_inputs.items():
-            save_json_file(
-                payload, daily_input_manifest_path(output_dir, day), immutable=True
             )
-        for day, report in reports.items():
-            save_daily_snapshot(output_dir, day, report)
-        export_trades_csv(
-            (trade for day in days for trade in day["trades"]),
-            output_dir / "trades.csv", previous_rows=previous_trades,
-        )
-        export_nav_daily_csv(
-            (row for day in days for row in nav_rows(day)),
-            output_dir / "nav_daily.csv", previous_rows=previous_nav,
-        )
-        if latest_report is not None:
-            save_latest_report(output_dir, latest_report)
-        # The checkpoint is published last and binds the state to its immutable manifest.
-        save_state_json(state, state_path)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            # 缺数据/坏数据只停止该标的记账，不阻断其他标的，也不发布虚假完整总账。
+            print(f"[运行失败] {ticker}: {exc}", file=sys.stderr)
+            results.append({"ticker": ticker, "status": "FAILED", "reason": str(exc)})
 
+    summary_result: dict[str, Any] | None = None
+    if not dry_run:
+        summary_result = build_and_save_summary(config, watchlist, target, now=now)
+
+    incomplete = [r["ticker"] for r in results if r.get("status") != "OK" or not r.get("complete")]
     prefix = "[DRY-RUN] " if dry_run else ""
     print(
-        f"{prefix}模式 {run_mode} | 起算日 {start} | 净值日 {engine.last_processed_date} | "
-        f"本次推进 {len(days)} 个交易日 | 累计 {engine.trading_days_processed} 个交易日"
+        f"{prefix}目标交易日 {target} | active {len(watchlist['active'])} 只 | "
+        f"OK {sum(1 for r in results if r['status'] == 'OK')} | 未完成 {incomplete or '无'}"
     )
-    print(" | ".join(f"{account} NAV {ledger.nav:.6f}" for account, ledger in engine.accounts.items()))
-    for day in days:
-        for marker in valuation_markers(day):
-            print(marker)
     return {
-        **summary,
-        "state": state,
-        "lag_warnings": lag_warnings,
-        "forward_excess_returns": forward_excess,
+        "target": target,
+        "active": list(watchlist["active"]),
+        "results": results,
+        "summary": summary_result,
+        "incomplete": incomplete,
+        "dry_run": dry_run,
     }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="sector_paper_sim 日频模拟撮合与账本输出")
+    parser = argparse.ArgumentParser(description="sector_paper_sim V4 单标模拟与组合总账统一入口")
     parser.add_argument("--config", type=Path, default=DEFAULT_SIM_CONFIG_PATH, help="模拟配置路径")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help="日频账本输出目录")
-    parser.add_argument("--as-of", help="截止日 YYYY-MM-DD，默认取全池最新行情日")
-    parser.add_argument("--from-scratch", action="store_true", help="从配置起算日重放")
-    parser.add_argument("--allow-lag", action="store_true", help="允许行情滞后时按 BS-01 日历推进")
-    parser.add_argument("--dry-run", action="store_true", help="计算净值并仅输出终端摘要")
-    parser.add_argument(
-        "--mode",
-        choices=("formal", "replay"),
-        default="formal",
-        help="运行模式：formal（正式前瞻，仅接受时序合格 LIVE 决策）或 replay（显式历史重放/状态初始化，允许 BACKFILL）",
-    )
+    parser.add_argument("--as-of", help="截止日 YYYY-MM-DD（默认按北京时间与交易日历取最新完成交易日）")
+    parser.add_argument("--from-scratch", action="store_true", help="忽略检查点，从本轮起算日重放并覆盖")
+    parser.add_argument("--dry-run", action="store_true", help="只计算并输出终端摘要，不写任何文件")
     return parser
 
 
@@ -543,14 +410,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
         outcome = run_daily_sim(
-            config_path=args.config, output_dir=args.output_dir, as_of=args.as_of,
-            from_scratch=args.from_scratch, allow_lag=args.allow_lag, dry_run=args.dry_run,
-            run_mode=args.mode,
+            config_path=args.config, as_of=args.as_of,
+            dry_run=args.dry_run, from_scratch=args.from_scratch,
         )
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError, csv.Error) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"[运行失败] {exc}", file=sys.stderr)
         return 2
-    if outcome.get("status") == "BLOCKED":
+    if any(result["status"] in ("FAILED", "BLOCKED") for result in outcome["results"]):
         return 2
     return 0
 

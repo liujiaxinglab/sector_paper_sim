@@ -1,4 +1,4 @@
-"""Atomic daily checkpoint, CSV ledgers and Markdown reports."""
+"""Atomic per-symbol checkpoints, CSV ledgers and Markdown reports (V4)."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ ACCOUNT_LABELS = {
     "A": "A 路由实验盘",
     "B1": "B1 纯机械海龟",
     "B2": "B2 纯机械网格",
-    "C": "C 行业等权 B&H",
-    "D": "D 沪深300 B&H",
+    "C": "C 死拿 B&H",
+    "D": "D 沪深300对照",
 }
 
 TRADES_CSV_COLUMNS = (
@@ -25,12 +25,9 @@ TRADES_CSV_COLUMNS = (
     "notional", "commission", "stamp_duty", "net_cash_flow", "regime", "trigger_price",
     "grid_level", "note",
 )
-EXCESS_COLUMNS = tuple(f"A_vs_{account}" for account in ACCOUNT_IDS[1:])
 NAV_CSV_COLUMNS = (
     "date", "account", "nav", "cash", "market_value", "equity", "daily_return", "cum_return",
-    "peak_equity", "drawdown", "max_drawdown", "dividend_cash", "trades_today", "suspended_symbols",
-    "lagged_symbols",
-    *EXCESS_COLUMNS,
+    "peak_equity", "drawdown", "max_drawdown", "dividend_cash", "trades_today",
 )
 
 
@@ -39,7 +36,7 @@ def _atomic_write_text(path: Path, content: str, *, immutable: bool = False) -> 
     if immutable and path.exists():
         if path.read_text(encoding="utf-8") != content:
             raise ValueError(
-                f"Immutable output conflict at {path}; archive it or use a new experiment directory"
+                f"Immutable output conflict at {path}; archive it or start a new round"
             )
         return path
     temporary = None
@@ -59,7 +56,7 @@ def _atomic_write_text(path: Path, content: str, *, immutable: bool = False) -> 
             except FileExistsError:
                 if path.read_text(encoding="utf-8") != content:
                     raise ValueError(
-                        f"Immutable output conflict at {path}; archive it or use a new experiment directory"
+                        f"Immutable output conflict at {path}; archive it or start a new round"
                     )
         else:
             os.replace(temporary, path)
@@ -98,6 +95,8 @@ def load_json_file(input_path: str | Path) -> dict[str, Any]:
 
 
 def read_csv_rows(path: Path, columns: tuple[str, ...]) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         if tuple(reader.fieldnames or ()) != columns:
@@ -155,9 +154,6 @@ def nav_rows(day: Mapping[str, Any]) -> Iterable[dict[str, Any]]:
     for account_id, metrics in day["accounts"].items():
         yield {
             "date": day["date"], "account": account_id, **metrics,
-            "suspended_symbols": " ".join(day["suspended"]),
-            "lagged_symbols": " ".join(day["lagged"]),
-            **(day["excess_returns"] if account_id == "A" else {}),
         }
 
 
@@ -169,15 +165,16 @@ def valuation_markers(day: Mapping[str, Any]) -> Iterable[str]:
 
 
 def build_daily_report(
-    day: Mapping[str, Any], *, start_date: str, trading_days: int,
-    symbol_names: Mapping[str, str],
+    day: Mapping[str, Any], *, symbol: str, symbol_name: str, start_date: str,
+    trading_days: int,
 ) -> str:
     lines = [
-        "# sector_paper_sim 日频净值",
+        f"# {symbol} {symbol_name} 日频净值",
         "",
-        f"- 起算日 {start_date}",
+        f"- 本轮起算日 {start_date}",
         f"- 净值日 {day['date']}",
-        f"- 累计交易日 {trading_days}",
+        f"- 本轮累计交易日 {trading_days}",
+        f"- 当日目标路由 {day.get('target_regime', '—')}",
         "",
         "| 账户 | 净值 | 日收益 | 累计收益 | 回撤 | 最大回撤 | 现金 | 持仓市值 | 权益 | 当日成交 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -189,20 +186,17 @@ def build_daily_report(
             f"{metrics['cash']:,.2f} | {metrics['market_value']:,.2f} | {metrics['equity']:,.2f} | "
             f"{metrics['trades_today']} |"
         )
-    lines.extend(["", "## A 组超额收益（百分点）", ""])
-    for account in ACCOUNT_IDS[1:]:
-        lines.append(f"- A 对 {account} {day['excess_returns'][f'A_vs_{account}'] * 100:+.2f}")
-
     lines.extend([
-        "", "## A 组收盘持仓与路由", "",
-        "| 标的 | 名称 | 目标路由 | 已执行路由 | 待清仓 | 持仓股数 | 网格挂单 | 估值价 |",
+        "", "## A 账户收盘持仓与路由", "",
+        "| 标的 | 名称 | 目标路由 | 已执行路由 | 待清仓 | 持仓股数 | 网格挂单 | 收盘价 |",
         "| --- | --- | --- | --- | --- | ---: | ---: | ---: |",
     ])
-    for symbol, position in day["routed_positions"].items():
-        close = day["closes"].get(symbol)
+    routed = day.get("routed_positions") or {}
+    for sym, position in routed.items():
+        close = day["closes"].get(sym)
         valuation = f"{close:.4f}" if close is not None else "—"
         lines.append(
-            f"| {symbol} | {symbol_names[symbol]} | {position['target_regime']} | "
+            f"| {sym} | {symbol_name} | {position['target_regime']} | "
             f"{position['active_regime'] or '—'} | {position['pending_liquidation'] or '—'} | "
             f"{position['shares']:,} | {position['grid_orders']} | {valuation} |"
         )
@@ -218,38 +212,15 @@ def build_daily_report(
                 lines.append(f"- {label} {event['div_cash']:,.6f} 元")
             else:
                 lines.append(f"- {label} {event['old_shares']:,} 股 → {event['new_shares']:,} 股")
-
-    run_mode = day.get("run_mode", "formal")
-    fwd_start = day.get("forward_eval_start_date")
-    backfill_window = day.get("backfill_replay_window")
-    routing_stats = day.get("routing_stats") or {}
-    window_desc = (
-        f"{backfill_window['start_date']}..{backfill_window['end_date']}"
-        if isinstance(backfill_window, Mapping)
-        else "未配置"
-    )
-    fwd_desc = fwd_start if fwd_start else "待用户确认（不混入 BACKFILL 信息增量）"
-    lines.extend([
-        "",
-        "## 路由来源与前瞻边界",
-        "",
-        f"- 运行模式：{run_mode}",
-        f"- 模拟资金起算日：{start_date} ｜ 历史初始化回放区间：{window_desc} ｜ 正式前瞻评价起点：{fwd_desc}",
-        (
-            f"- 截至当日路由记录统计：已生效 LIVE {routing_stats.get('live_records_applied', 0)} 条"
-            f"（前瞻期内 LIVE {routing_stats.get('forward_live_records_applied', 0)} 条），"
-            f"已隔离 BACKFILL {routing_stats.get('backfill_records_excluded', 0)} 条"
-            "（BACKFILL 仅用于状态初始化或历史重放，不计入信息路由增量统计）"
-        ),
-    ])
-    effective_records = day.get("effective_route_records") or []
-    if effective_records:
-        for rec in effective_records:
-            rec_ts = rec.get("recorded_at") or "null（历史补录时间边界见台账）"
+    if day["trades"]:
+        lines.extend(["", "## 当日成交", "",
+                      "| 账户 | trade_id | 动作 | 方向 | 股数 | 价格 | 金额 | 佣金 |",
+                      "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |"])
+        for trade in day["trades"]:
             lines.append(
-                f"- 当日生效路由：{rec['symbol']} {rec.get('prev_regime', '—')} -> {rec['regime']} "
-                f"[{rec['record_type']}]（decision_date={rec.get('decision_date') or '—'}, "
-                f"effective_date={rec['effective_date']}, recorded_at={rec_ts}）"
+                f"| {trade['account']} | {trade['trade_id']} | {trade['action']} | {trade['side']} | "
+                f"{trade['shares']:,} | {trade['price']:.4f} | {trade['notional']:,.2f} | "
+                f"{trade['commission']:,.2f} |"
             )
     return "\n".join(lines) + "\n"
 

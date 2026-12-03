@@ -1,11 +1,9 @@
 {
   "project_name": "sector_paper_sim",
-  "start_date": "2026-11-23",
-  "backfill_replay_window": {
-    "start_date": "2026-11-23",
-    "end_date": "2026-11-26"
-  },
-  "forward_eval_start_date": "2026-11-27",
+  "benchmark": "159330.SZ",
+  "configs_dir": "configs",
+  "output_dir": "output",
+  "archive_dir": "archive",
   "upstream_paths": {
     "tdx_daily_dir": "../QuantData/raw/tdx/vipdoc_parsed",
     "trade_calendar_dir": "../QuantData/raw/baostock/query_trade_dates",
@@ -15,9 +13,8 @@
   },
   "account_defaults": {
     "initial_capital": 100000.0,
-    "sector_max_weight": 0.1666667,
     "lot_size": 100,
-    "commission_rate": 0.0002,
+    "commission_rate": 0.00005,
     "min_commission": 0.1,
     "stamp_duty_rate": 0.0,
     "dividend_reinvest": true
@@ -37,16 +34,5 @@
       "initial_slices": 4,
       "initial_position_ratio": 0.5
     }
-  },
-  "universe": {
-    "benchmark": "159330.SZ",
-    "sectors": [
-      "512400.SH",
-      "510720.SH",
-      "159622.SZ",
-      "515790.SH",
-      "512480.SH",
-      "512880.SH"
-    ]
   }
 }
