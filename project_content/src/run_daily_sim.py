@@ -381,7 +381,11 @@ def run_daily_sim(
     if not dry_run:
         summary_result = build_and_save_summary(config, watchlist, target, now=now)
 
-    incomplete = [r["ticker"] for r in results if r.get("status") != "OK" or not r.get("complete")]
+    incomplete = [
+        r["ticker"] for r in results
+        if (r.get("status") == "OK" and not r.get("complete"))
+        or r.get("status") not in ("OK", "SKIPPED")
+    ]
     prefix = "[DRY-RUN] " if dry_run else ""
     print(
         f"{prefix}目标交易日 {target} | active {len(watchlist['active'])} 只 | "
