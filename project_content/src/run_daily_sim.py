@@ -39,7 +39,7 @@ from src.data_loader import (
     load_watchlist,
 )
 from src.engine import ACCOUNT_IDS, ENGINE_SCHEMA_VERSION, SimulationEngine
-from src.portfolio_summary import build_and_save_summary
+from src.portfolio_summary import SUMMARY_DAILY_COLUMNS, build_and_save_summary
 from src.reporter import (
     NAV_CSV_COLUMNS,
     TRADES_CSV_COLUMNS,
@@ -168,40 +168,68 @@ def _next_trading_day(trading_dates: Sequence[str], after: str) -> str | None:
 
 
 def _peer_target_coverage(
-    output_dir: Path, archive_dir: Path, configs_dir: Path, ticker: str, target: str,
+    output_dir: Path, archive_dir: Path, ticker: str, target: str,
 ) -> str:
-    """在跟标的对目标日的覆盖状态：covered / lagging / new（无历史全新标的）。"""
-    state_path = output_dir / ticker / "state.json"
+    """在跟标的对目标日的覆盖状态：covered / lagging / new（无账本历史的全新标的）。
+
+    不以 configs/<ticker>.json 是否存在判定 lagging：用户预建或自动落盘的配置
+    本身不代表已有账本历史，避免预建配置或同日重跑把完成日误翻转为未完成。
+    """
+    symbol_dir = output_dir / ticker
+    state_path = symbol_dir / "state.json"
     if state_path.is_file():
         last = load_state_json(state_path).get("last_processed_date")
         if isinstance(last, str) and last >= target:
             return "covered"
         return "lagging"
-    if (_latest_archived_last_date(archive_dir, ticker) or "") >= target:
-        return "covered"
-    if (configs_dir / f"{ticker}.json").is_file():
-        # 已参与过运行（如缺数据未建账）但尚未记账到目标日：按未完成处理。
+    if symbol_dir.is_dir() and _round_artifacts_exist(symbol_dir):
         return "lagging"
+    archived_last = _latest_archived_last_date(archive_dir, ticker)
+    if archived_last is not None:
+        return "covered" if archived_last >= target else "lagging"
     return "new"
 
 
+def _summary_marks_day_incomplete(output_dir: Path, target: str) -> bool:
+    """summary_latest.md 是否明确记录目标日为未完整记账（临时总账）。"""
+    summary_path = output_dir / "summary_latest.md"
+    if not summary_path.is_file():
+        return False
+    text = summary_path.read_text(encoding="utf-8")
+    return f"- 目标交易日 {target}" in text and "**总账不完整**" in text
+
+
+def _summary_has_date(output_dir: Path, target: str) -> bool:
+    """summary_daily.csv 是否已存在目标日的组合记账行。"""
+    summary_csv = output_dir / "summary_daily.csv"
+    if not summary_csv.is_file():
+        return False
+    rows = read_csv_rows(summary_csv, SUMMARY_DAILY_COLUMNS)
+    return any(row.get("date") == target for row in rows)
+
+
 def _portfolio_day_completed(
-    output_dir: Path, archive_dir: Path, configs_dir: Path,
-    active: Sequence[str], target: str,
+    output_dir: Path, archive_dir: Path, active: Sequence[str], target: str,
 ) -> bool:
     """目标日组合记账是否已完成（区别于未完整记账的临时总账）。
 
-    以现有 state.json / 归档轮检查点 / configs/<ticker>.json 为口径：存在非全新
-    在跟标的、且全部非全新在跟标的检查点已达目标日，即视为目标日已完成；全新
-    标的（从未参与运行、无历史）不参与判定，避免把新增标的自己当作未完成证据，
-    也避免把缺数据未建账的既有标的误当成全新标的而永久锁住该日。
+    以现有 state.json / output/<ticker> 账本 / 归档轮检查点 / summary_latest.md /
+    summary_daily.csv 为口径，不以 configs/<ticker>.json 是否存在作为 lagging 依据：
+    - 若 summary_latest.md 明确标记目标日为「总账不完整」（如首次运行部分标的
+      BLOCKED/NO_DATA 形成的临时总账），返回 False，确保补齐后可正常起算完善；
+    - 否则，全部已有账本历史的在跟标的检查点均已达目标日（且至少存在一个此类标的，
+      或全量退出切换时 summary_daily.csv 已有目标日记录），即视为目标日已完成。
     """
+    if _summary_marks_day_incomplete(output_dir, target):
+        return False
     peers = [
-        _peer_target_coverage(output_dir, archive_dir, configs_dir, ticker, target)
+        _peer_target_coverage(output_dir, archive_dir, ticker, target)
         for ticker in active
     ]
     established = [c for c in peers if c != "new"]
-    return bool(established) and all(c == "covered" for c in established)
+    if established:
+        return all(c == "covered" for c in established)
+    return _summary_has_date(output_dir, target)
 
 
 def ensure_symbol_config(
@@ -297,7 +325,8 @@ def run_symbol_round(
     if not from_scratch and (symbol_dir / "state.json").is_file():
         state = load_state_json(symbol_dir / "state.json")
 
-    symbol_config = ensure_symbol_config(configs_dir, ticker, defaults, dry_run=dry_run)
+    # 先仅在内存读取配置，确认非「已完成日推迟新增」后再按需落盘自动配置。
+    symbol_config = load_symbol_config(configs_dir, ticker, defaults)
     round_start: str | None = symbol_config.get("start_date")
     if state is not None:
         if state.get("schema_version") != ENGINE_SCHEMA_VERSION:
@@ -388,9 +417,25 @@ def run_symbol_round(
                     ),
                 }
             round_start = switch_day
+        elif portfolio_day_completed:
+            # 目标日组合已完成记账：同日新增的无历史 active 标的推迟至下一
+            # 未记账交易日起算，不落盘自动配置、不建当日账本、不覆写已完成日组合历史。
+            return {
+                "ticker": ticker,
+                "status": "SKIPPED",
+                "reason": (
+                    f"目标日 {target} 组合已完成记账；新增标的推迟至下一未记账"
+                    "交易日起算，本日不建账"
+                ),
+                "last_processed_date": None,
+                "deferred_new": True,
+            }
         elif effective_end < target:
             # 首次正式运行：目标日的标的及基准日线齐备后才以目标日起算建账；
             # 缺目标日数据不提前起算或建账，start_date 保持 null。
+            symbol_config = ensure_symbol_config(
+                configs_dir, ticker, defaults, dry_run=dry_run
+            )
             return {
                 "ticker": ticker,
                 "status": "NO_DATA",
@@ -401,20 +446,9 @@ def run_symbol_round(
                 "effective_end": effective_end,
             }
         else:
-            if portfolio_day_completed:
-                # 目标日组合已完成记账：同日新增的无历史 active 标的推迟至下一
-                # 未记账交易日起算，不建当日账本、不覆写已完成日组合历史。
-                return {
-                    "ticker": ticker,
-                    "status": "SKIPPED",
-                    "reason": (
-                        f"目标日 {target} 组合已完成记账；新增标的推迟至下一未记账"
-                        "交易日起算，本日不建账"
-                    ),
-                    "last_processed_date": None,
-                    "deferred_new": True,
-                }
             round_start = target
+
+    symbol_config = ensure_symbol_config(configs_dir, ticker, defaults, dry_run=dry_run)
 
     gate = assess_corporate_actions_gate(
         bundle.metadata["corporate_actions_as_of"],
@@ -537,7 +571,7 @@ def run_daily_sim(
     output_dir = Path(config["output_dir"])
     archive_dir = Path(config["archive_dir"])
     portfolio_day_completed = _portfolio_day_completed(
-        output_dir, archive_dir, configs_dir, watchlist["active"], target
+        output_dir, archive_dir, watchlist["active"], target
     )
     if not dry_run:
         configs_dir.mkdir(parents=True, exist_ok=True)

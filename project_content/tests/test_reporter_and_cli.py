@@ -379,13 +379,12 @@ def add_symbol_data(env: dict[str, Path], ticker: str) -> None:
 
 
 def write_ledger(env: dict[str, Path], as_of: str, coverage: dict[str, str] | None) -> None:
+    symbols = list(dict.fromkeys([BENCHMARK, ACTIVE_A, ACTIVE_B, *(coverage or {})]))
     payload = {
         "schema_version": "2.0.0",
         "as_of": as_of,
-        "cash_dividends_by_symbol": {
-            sym: [] for sym in (BENCHMARK, ACTIVE_A, ACTIVE_B)
-        },
-        "splits_by_symbol": {sym: [] for sym in (BENCHMARK, ACTIVE_A, ACTIVE_B)},
+        "cash_dividends_by_symbol": {sym: [] for sym in symbols},
+        "splits_by_symbol": {sym: [] for sym in symbols},
     }
     if coverage is not None:
         payload["coverage_by_symbol"] = coverage
@@ -472,9 +471,7 @@ def test_cli_same_day_new_active_defers_on_completed_day(sim_env):
     assert result["status"] == "SKIPPED" and result["deferred_new"] is True
     assert "推迟" in result["reason"]
     assert not (sim_env["output"] / NEW_ACTIVE).exists(), "已完成日同日新增不建账"
-    assert json.loads(
-        (sim_env["configs"] / f"{NEW_ACTIVE}.json").read_text(encoding="utf-8")
-    )["start_date"] is None, "推迟新增不回写起算日"
+    assert not (sim_env["configs"] / f"{NEW_ACTIVE}.json").exists(), "推迟新增不落盘自动配置"
     assert (sim_env["output"] / "summary_daily.csv").read_text(
         encoding="utf-8"
     ) == daily_before, "已完成组合历史不被覆写"
@@ -533,6 +530,113 @@ def test_cli_new_active_can_start_on_incomplete_day(sim_env):
     rows_1203 = [l for l in daily.splitlines() if l.startswith(f"{DAYS[3]},")]
     c_row = next(l for l in rows_1203 if ",C," in l)
     assert ",3," in c_row, "补齐后当日总账完善为三只在跟标的"
+
+
+def test_cli_same_day_new_active_defers_on_repeated_reruns(sim_env):
+    """回归：已完成日新增 active 标的连续两次同日重跑均 SKIPPED，不落盘配置、不覆写历史。"""
+    add_symbol_data(sim_env, NEW_ACTIVE)
+    run(sim_env, as_of=DAYS[2])
+    daily_before = (sim_env["output"] / "summary_daily.csv").read_text(encoding="utf-8")
+    write_watchlist_with_new(sim_env, {NEW_ACTIVE: "active"})
+
+    for attempt in (1, 2):
+        outcome = run(sim_env, as_of=DAYS[2])
+        result = next(r for r in outcome["results"] if r["ticker"] == NEW_ACTIVE)
+        assert result["status"] == "SKIPPED" and result["deferred_new"] is True, (
+            f"第 {attempt} 次同日重跑必须仍为 SKIPPED 推迟"
+        )
+        assert outcome["incomplete"] == []
+        assert not (sim_env["output"] / NEW_ACTIVE).exists(), f"第 {attempt} 次重跑不得建账"
+        assert not (sim_env["configs"] / f"{NEW_ACTIVE}.json").exists(), (
+            f"第 {attempt} 次推迟新增不得落盘自动配置"
+        )
+        assert (sim_env["output"] / "summary_daily.csv").read_text(
+            encoding="utf-8"
+        ) == daily_before, f"第 {attempt} 次重跑 summary_daily.csv 必须逐字节不变"
+
+
+def test_cli_same_day_new_active_with_precreated_config_still_defers(sim_env):
+    """回归：预建 configs/<new>.json (start_date: null) 后同日加入 active 仍推迟，不覆写历史。"""
+    add_symbol_data(sim_env, NEW_ACTIVE)
+    run(sim_env, as_of=DAYS[2])
+    daily_before = (sim_env["output"] / "summary_daily.csv").read_text(encoding="utf-8")
+
+    # 预建配置文件（start_date: null、自定义本金），再把该标的加入 active。
+    precreated_path = sim_env["configs"] / f"{NEW_ACTIVE}.json"
+    write_json(
+        precreated_path,
+        {
+            "ticker": NEW_ACTIVE,
+            "start_date": None,
+            "initial_capital": 150000.0,
+            "commission_rate": 0.0001,
+            "min_commission": 5.0,
+            "stamp_duty_rate": 0.0,
+            "lot_size": 100,
+            "dividend_reinvest": True,
+        },
+    )
+    write_watchlist_with_new(sim_env, {NEW_ACTIVE: "active"})
+
+    for attempt in (1, 2):
+        outcome = run(sim_env, as_of=DAYS[2])
+        result = next(r for r in outcome["results"] if r["ticker"] == NEW_ACTIVE)
+        assert result["status"] == "SKIPPED" and result["deferred_new"] is True, (
+            f"预建配置第 {attempt} 次同日运行必须仍为 SKIPPED 推迟"
+        )
+        assert outcome["incomplete"] == []
+        assert not (sim_env["output"] / NEW_ACTIVE).exists(), "预建配置推迟不得建当日账本"
+        assert json.loads(precreated_path.read_text(encoding="utf-8"))["start_date"] is None
+        assert (sim_env["output"] / "summary_daily.csv").read_text(
+            encoding="utf-8"
+        ) == daily_before, "预建配置同日新增不得覆写已完成历史"
+
+    # 下一有效日（12-03）以预建本金正常起算。
+    (sim_env["tdx"] / ACTIVE_B / "20261205_150000.csv").write_text(
+        bar_rows(FULL_DATES), encoding="utf-8"
+    )
+    outcome = run(sim_env, as_of=DAYS[3])
+    result = next(r for r in outcome["results"] if r["ticker"] == NEW_ACTIVE)
+    assert result["status"] == "OK" and result["complete"] is True
+    new_state = json.loads(
+        (sim_env["output"] / NEW_ACTIVE / "state.json").read_text(encoding="utf-8")
+    )
+    assert new_state["start_date"] == DAYS[3] and new_state["initial_capital"] == 150000.0
+
+
+def test_cli_blocked_incomplete_day_allows_completion_and_new_active(sim_env):
+    """回归：BLOCKED 形成的未完整临时总账日，补齐后原标的与同日新增均可正常起算完善。"""
+    add_symbol_data(sim_env, NEW_ACTIVE)
+    # 首次在 DAYS[2] 运行，ACTIVE_B 权益覆盖滞后到 DAYS[1] → BLOCKED，形成未完整临时总账。
+    write_ledger(sim_env, CAL_END, {
+        BENCHMARK: DAYS[2],
+        ACTIVE_A: DAYS[2],
+        ACTIVE_B: DAYS[1],
+        NEW_ACTIVE: DAYS[2],
+    })
+    outcome = run(sim_env, as_of=DAYS[2])
+    statuses = {r["ticker"]: r["status"] for r in outcome["results"]}
+    assert statuses == {ACTIVE_A: "OK", ACTIVE_B: "BLOCKED"}
+    assert outcome["incomplete"] == [ACTIVE_B]
+    assert not (sim_env["output"] / ACTIVE_B / "state.json").exists()
+    assert "总账不完整" in (sim_env["output"] / "summary_latest.md").read_text(encoding="utf-8")
+
+    # 补齐权益覆盖并同日新增 NEW_ACTIVE：未完成日不得锁死，ACTIVE_B 与 NEW_ACTIVE 均正常起算。
+    write_ledger(sim_env, CAL_END, {
+        BENCHMARK: DAYS[2],
+        ACTIVE_A: DAYS[2],
+        ACTIVE_B: DAYS[2],
+        NEW_ACTIVE: DAYS[2],
+    })
+    write_watchlist_with_new(sim_env, {NEW_ACTIVE: "active"})
+    outcome = run(sim_env, as_of=DAYS[2])
+    statuses = {r["ticker"]: r["status"] for r in outcome["results"]}
+    assert statuses == {ACTIVE_A: "SKIPPED", ACTIVE_B: "OK", NEW_ACTIVE: "OK"}
+    assert outcome["incomplete"] == []
+    daily = (sim_env["output"] / "summary_daily.csv").read_text(encoding="utf-8")
+    rows_1202 = [l for l in daily.splitlines() if l.startswith(f"{DAYS[2]},")]
+    c_row = next(l for l in rows_1202 if ",C," in l)
+    assert ",3," in c_row, "未完成临时总账日补齐后应完善为三只在跟标的"
 
 
 def test_cli_capital_change_blocked_gate_keeps_old_round(sim_env):
