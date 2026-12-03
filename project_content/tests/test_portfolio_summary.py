@@ -348,6 +348,115 @@ def test_archived_ledgers_sequence_order_not_lexicographic(tmp_path):
     )
 
 
+def test_archived_round_day_number_not_misread_as_sequence(tmp_path):
+    """目录名 <start>_<end> 末尾日号 DD>=3 时不得误解析为归档序号。
+
+    如 2026-12-15_2026-12-15 无 -N 后缀应视为第 1 轮（旧正则会把日期尾部的
+    -15 误读为 seq=15，反排在 -2/-10 之后并倒改历史）。
+    """
+    from src.portfolio_summary import load_archived_ledgers
+    from src.reporter import NAV_CSV_COLUMNS, TRADES_CSV_COLUMNS, render_csv
+
+    archive = tmp_path / "archive"
+    ticker_dir = archive / "rounds" / "512880.SH"
+    config = {"archive_dir": str(archive)}
+    watchlist = {"symbols": {}}
+
+    def make_round(name: str, equity: float, start: str = "2026-12-15") -> None:
+        round_dir = ticker_dir / name
+        round_dir.mkdir(parents=True)
+        state = {
+            "symbol": "512880.SH", "start_date": start,
+            "initial_capital": equity, "last_processed_date": start,
+        }
+        (round_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        nav_row = {
+            "date": start, "account": "C", "nav": 1.0, "cash": equity,
+            "market_value": 0.0, "equity": equity, "daily_return": 0.0,
+            "cum_return": 0.0, "peak_equity": equity, "drawdown": 0.0,
+            "max_drawdown": 0.0, "dividend_cash": 0.0, "trades_today": 0,
+        }
+        (round_dir / "nav_daily.csv").write_text(
+            render_csv(NAV_CSV_COLUMNS, [nav_row], key=lambda r: (r["date"], r["account"])),
+            encoding="utf-8",
+        )
+        (round_dir / "trades.csv").write_text(
+            render_csv(TRADES_CSV_COLUMNS, [], key=lambda r: 0), encoding="utf-8",
+        )
+
+    make_round("2026-11-10_2026-11-15", 90000.0, start="2026-11-10")
+    make_round("2026-12-15_2026-12-15", 100000.0)
+    make_round("2026-12-15_2026-12-15-2", 110000.0)
+    make_round("2026-12-15_2026-12-15-10", 120000.0)
+    # 不符合 <start>_<end>[-N] 格式的目录名跳过，不参与组合历史。
+    make_round("old_backup", 999999.0)
+
+    ledgers = load_archived_ledgers(config, watchlist)
+    assert [ledger.initial_capital for ledger in ledgers] == [
+        90000.0, 100000.0, 110000.0, 120000.0,
+    ]
+    rows = {row["date"]: row for row in compute_portfolio_series(ledgers)["C"]}
+    assert rows["2026-12-15"]["begin_assets"] == pytest.approx(120000.0), (
+        "同起算日多轮重叠时取最近归档轮（-10），第 1 轮不得因日期尾号反排覆盖新轮"
+    )
+
+
+def test_holdings_table_uses_per_symbol_fees_and_lot_size(tmp_path):
+    """某标的自定义费率/整手时，持仓表参考股数按该标的 configs_dir/<ticker>.json 计算。"""
+    from src.portfolio_summary import build_holdings_table
+    from src.strategies import max_affordable_shares
+
+    ticker = "512880.SH"
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir()
+    sym_cfg = {
+        "ticker": ticker, "start_date": None, "initial_capital": 100000.0,
+        "commission_rate": 0.001, "min_commission": 5.0,
+        "stamp_duty_rate": 0.0, "lot_size": 200, "dividend_reinvest": True,
+    }
+    (configs_dir / f"{ticker}.json").write_text(
+        json.dumps(sym_cfg), encoding="utf-8"
+    )
+    config = {
+        "configs_dir": str(configs_dir),
+        "account_defaults": {
+            "initial_capital": 100000.0, "lot_size": 100,
+            "commission_rate": 0.00005, "min_commission": 0.1,
+            "stamp_duty_rate": 0.0, "dividend_reinvest": True,
+        },
+    }
+    ledger = make_ledger(
+        ticker, [{"date": "2026-12-02", "account": "B1", "equity": 100000.0}]
+    )
+    b1_state = ledger.state["accounts"]["B1"]
+    b1_state["equity"] = 100000.0
+    b1_state["cash"] = 100000.0
+    b1_state.setdefault("symbol_states", {})[ticker] = {
+        "pending_turtle": {"side": "BUY", "trigger_price": 1.0},
+    }
+
+    def estimated_shares(lines: list[str]) -> int:
+        row = next(line for line in lines if line.startswith(f"| {ticker} | B1 海龟"))
+        return int(row.split("|")[7].strip().replace(",", ""))
+
+    with_symbol_config = build_holdings_table(
+        [ledger], "2026-12-02", fees=(0.00005, 0.1, 0.0), lot_size=100, config=config,
+    )
+    expected_custom = max_affordable_shares(100000.0, 1.0, 200, 0.001, 5.0, 0.0)
+    expected_default = max_affordable_shares(100000.0, 1.0, 100, 0.00005, 0.1, 0.0)
+    assert estimated_shares(with_symbol_config) == expected_custom, (
+        "参考股数按该标的自定义费率/整手计算"
+    )
+    assert estimated_shares(with_symbol_config) != expected_default
+
+    without_config = build_holdings_table(
+        [ledger], "2026-12-02", fees=(0.00005, 0.1, 0.0), lot_size=100, config=None,
+    )
+    assert estimated_shares(without_config) == expected_default, (
+        "config 缺省时回退传入的全局默认费率/整手"
+    )
+
+
 def test_summary_close_confirmed_turtle_reference(sim_env):
     """正常交易日收盘后按当日收盘行情给出海龟次日参考信号，不再永远显示无。"""
     cli_run(sim_env, as_of=DAYS[2])

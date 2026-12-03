@@ -23,6 +23,7 @@ from src.data_loader import (
     build_forward_adjusted_daily,
     load_market_bundle,
     load_regime_history,
+    load_symbol_config,
     load_trade_calendar,
     regime_streak_days,
 )
@@ -100,21 +101,28 @@ def load_archived_ledgers(
 ) -> list[SymbolLedger]:
     """已归档轮次（退出/改本金/残缺轮）账本，用于组合总账保留历史日、不倒改历史。
 
-    同一标的各轮按归档序号数值升序排列（目录后缀 -N 为归档顺序），保证
-    同一起算日的多轮重叠时取最近归档的一轮（与 summary_daily.csv 已有口径一致）。
+    同一标的各轮按 (<start>_<end>, 归档序号, 目录名) 升序排列（目录名
+    <start>_<end>[-N]，-N 为同一起算范围的归档顺序），保证同一起算日的多轮
+    重叠时取最近归档的一轮（与 summary_daily.csv 已有口径一致）。目录名不符合
+    上述格式的目录跳过，不参与组合历史。
     """
     rounds_dir = Path(config["archive_dir"]) / "rounds"
     ledgers: list[SymbolLedger] = []
     if not rounds_dir.is_dir():
         return ledgers
+    round_name_pattern = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2})(?:-(\d+))?$")
     for ticker_dir in sorted(p for p in rounds_dir.iterdir() if p.is_dir()):
-        rounds: list[tuple[int, str, Path]] = []
+        rounds: list[tuple[str, int, Path]] = []
         for round_dir in ticker_dir.iterdir():
             if not round_dir.is_dir() or not (round_dir / "state.json").is_file():
                 continue
-            match = re.search(r"-(\d+)$", round_dir.name)
-            rounds.append((int(match.group(1)) if match else 1, round_dir.name, round_dir))
-        for _seq, _name, round_dir in sorted(rounds):
+            match = round_name_pattern.fullmatch(round_dir.name)
+            if match is None:
+                continue
+            base = match.group(1)
+            seq = int(match.group(2)) if match.group(2) else 1
+            rounds.append((base, seq, round_dir))
+        for _base, _seq, round_dir in sorted(rounds, key=lambda item: (item[0], item[1], item[2].name)):
             ticker = ticker_dir.name
             info = watchlist["symbols"].get(ticker, {})
             ledgers.append(
@@ -406,11 +414,36 @@ def build_holdings_table(
         last_date = ledger.last_processed_date
         return f"（数据截至 {last_date}）" if last_date != target else ""
 
+    symbol_params_cache: dict[str, tuple[tuple[float, float, float], int]] = {}
+
+    def symbol_params(ticker: str) -> tuple[tuple[float, float, float], int]:
+        """按标的读取 configs_dir/<ticker>.json 的实际费率/整手；缺省回退全局默认。"""
+        if ticker not in symbol_params_cache:
+            resolved = (fees, lot_size)
+            if config and config.get("configs_dir"):
+                try:
+                    sym = load_symbol_config(
+                        config["configs_dir"], ticker, config["account_defaults"]
+                    )
+                    resolved = (
+                        (
+                            float(sym["commission_rate"]),
+                            float(sym["min_commission"]),
+                            float(sym["stamp_duty_rate"]),
+                        ),
+                        int(sym["lot_size"]),
+                    )
+                except (OSError, ValueError, TypeError, KeyError):
+                    resolved = (fees, lot_size)
+            symbol_params_cache[ticker] = resolved
+        return symbol_params_cache[ticker]
+
     for ledger in ledgers:
         closes = ledger.state.get("last_known_closes") or {}
         ticker = ledger.ticker
         close = closes.get(ticker)
         close_text = f"{close:.4f}" if close is not None else "—"
+        sym_fees, sym_lot_size = symbol_params(ticker)
         for account in STRATEGY_ACCOUNTS:
             account_state = ledger.state["accounts"].get(account, {})
             position = (account_state.get("positions") or {}).get(ticker) or {}
@@ -421,10 +454,10 @@ def build_holdings_table(
                 regime = state.get("active_regime") or "—"
                 if regime == "TREND_UP":
                     trigger, estimated, note = _turtle_reference(
-                        ledger, "A", fees, lot_size, bundle_for(ticker)
+                        ledger, "A", sym_fees, sym_lot_size, bundle_for(ticker)
                     )
                 elif regime == "RANGE_GRID":
-                    trigger, estimated, note = _grid_reference(ledger, "A", fees, lot_size)
+                    trigger, estimated, note = _grid_reference(ledger, "A", sym_fees, sym_lot_size)
                 else:
                     trigger, estimated, note = "无", "—", f"路由 {regime}（现金持有）"
                 note += lag_suffix(ledger)
@@ -434,7 +467,7 @@ def build_holdings_table(
                 )
             elif account == "B1":
                 trigger, estimated, note = _turtle_reference(
-                    ledger, "B1", fees, lot_size, bundle_for(ticker)
+                    ledger, "B1", sym_fees, sym_lot_size, bundle_for(ticker)
                 )
                 note += lag_suffix(ledger)
                 lines.append(
@@ -442,7 +475,7 @@ def build_holdings_table(
                     f"{trigger} | {estimated} | {note} |"
                 )
             elif account == "B2":
-                trigger, estimated, note = _grid_reference(ledger, "B2", fees, lot_size)
+                trigger, estimated, note = _grid_reference(ledger, "B2", sym_fees, sym_lot_size)
                 note += lag_suffix(ledger)
                 lines.append(
                     f"| {ticker} | B2 网格 | {shares:,} | {avg_cost:.4f} | {close_text} | "
