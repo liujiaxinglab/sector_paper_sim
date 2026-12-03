@@ -4,12 +4,21 @@
 目标日真实日线齐备（缺数据停止该标的记账，不以旧价格推进）；分红拆股准确
 （公司行为台账门禁保留）。退出/恢复/改本金按轮归档 archive_dir/rounds/<ticker>/，
 不造卖单、不倒改历史；组合资金增减不算盈亏。
+
+6t06r1 集中整改口径：
+- 新轮 start_date=null 时，目标日的标的及基准日线、相关权益覆盖齐备后才以目标日
+  起算回写配置并建账；缺目标日数据保持 null 不提前起算。
+- 已完成交易日的退出、恢复、新增或改本金统一从下一未记账交易日起生效；同日重复
+  执行不归档旧轮、不重开、不覆盖该日已完成收益；下一有效日数据齐备再冻结/归档
+  旧轮、以新本金另起一轮。
+- 任何 active 标的未完成目标日，CLI 返回非零。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -129,6 +138,35 @@ def _reset_symbol_start_date(configs_dir: Path, ticker: str) -> None:
     save_json_file(payload, path)
 
 
+ARCHIVED_ROUND_NAME_PATTERN = re.compile(
+    r"^\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}(?:-\d+)?$"
+)
+
+
+def _latest_archived_last_date(archive_dir: Path, ticker: str) -> str | None:
+    """最近一次归档轮的最后记账日（退出/恢复后据此从下一未记账交易日另起）。"""
+    rounds_dir = archive_dir / "rounds" / ticker
+    if not rounds_dir.is_dir():
+        return None
+    best: str | None = None
+    for round_dir in sorted(rounds_dir.iterdir()):
+        if not round_dir.is_dir() or not ARCHIVED_ROUND_NAME_PATTERN.fullmatch(round_dir.name):
+            continue
+        state_path = round_dir / "state.json"
+        if not state_path.is_file():
+            continue
+        state = load_state_json(state_path)
+        last = state.get("last_processed_date")
+        if isinstance(last, str) and (best is None or last > best):
+            best = last
+    return best
+
+
+def _next_trading_day(trading_dates: Sequence[str], after: str) -> str | None:
+    """First BS-01 trading date strictly after ``after`` (None when unavailable)."""
+    return next((day for day in trading_dates if day > after), None)
+
+
 def ensure_symbol_config(
     configs_dir: Path, ticker: str, defaults: Mapping[str, Any], *, dry_run: bool,
 ) -> dict[str, Any]:
@@ -214,14 +252,14 @@ def run_symbol_round(
     """Account one active symbol through ``target``; missing data stops its ledger."""
     defaults = config["account_defaults"]
     output_dir = Path(config["output_dir"])
+    archive_dir = Path(config["archive_dir"])
+    configs_dir = Path(config["configs_dir"])
     symbol_dir = output_dir / ticker
     state = None
     if not from_scratch and (symbol_dir / "state.json").is_file():
         state = load_state_json(symbol_dir / "state.json")
 
-    symbol_config = ensure_symbol_config(
-        Path(config["configs_dir"]), ticker, defaults, dry_run=dry_run
-    )
+    symbol_config = ensure_symbol_config(configs_dir, ticker, defaults, dry_run=dry_run)
     round_start: str | None = symbol_config.get("start_date")
     if state is not None:
         if state.get("schema_version") != ENGINE_SCHEMA_VERSION:
@@ -229,27 +267,105 @@ def run_symbol_round(
                 f"{ticker}: state.json schema {state.get('schema_version')!r} is not "
                 f"{ENGINE_SCHEMA_VERSION}; 归档旧轮后重建"
             )
-        saved_capital = float(state["initial_capital"])
-        if abs(saved_capital - float(symbol_config["initial_capital"])) > 1e-9:
-            # 改本金：旧轮按最后记账资产冻结归档，新轮另起，不算盈亏。
-            state = None
-            round_start = None
-            if not dry_run:
-                destination = archive_round(output_dir, Path(config["archive_dir"]), ticker)
-                _reset_symbol_start_date(Path(config["configs_dir"]), ticker)
-                print(f"[改本金] {ticker} 旧轮已归档至 {destination}，新轮另起")
-        else:
-            round_start = str(state["start_date"])
+        round_start = str(state["start_date"])
     elif round_start is None and _round_artifacts_exist(symbol_dir):
         # 无检查点的残缺轮：视为旧轮归档后另起。
         if not dry_run:
-            destination = archive_round(output_dir, Path(config["archive_dir"]), ticker)
+            destination = archive_round(output_dir, archive_dir, ticker)
             print(f"[残缺轮] {ticker} 旧产物已归档至 {destination}")
         round_start = None
 
     bundle = load_market_bundle(config, ticker)
     data_end = bundle.metadata["data_end_date"]
     effective_end = min(target, data_end)
+    trading_dates = bundle.authoritative_trading_dates
+
+    if state is not None:
+        saved_capital = float(state["initial_capital"])
+        if abs(saved_capital - float(symbol_config["initial_capital"])) > 1e-9:
+            # 改本金：自下一未记账交易日起另起一轮，不算盈亏；目标日已完成或下一
+            # 有效日数据未齐备时推迟，不归档旧轮、不覆盖已完成收益。
+            last = state.get("last_processed_date")
+            if last is not None and last >= target:
+                return {
+                    "ticker": ticker,
+                    "status": "SKIPPED",
+                    "reason": (
+                        f"同日已完成（检查点 {last} >= 目标 {target}）；"
+                        "本金变更推迟至下一未记账交易日生效，本日不归档不重跑"
+                    ),
+                    "last_processed_date": last,
+                }
+            switch_day = _next_trading_day(trading_dates, last) if last else None
+            if last is not None and (switch_day is None or switch_day > effective_end):
+                return {
+                    "ticker": ticker,
+                    "status": "OK",
+                    "round_start": round_start,
+                    "last_processed_date": last,
+                    "processed_dates": [],
+                    "complete": False,
+                    "lag_note": (
+                        f"本金变更生效日 {switch_day or '（下一未记账交易日）'} 行情未齐备"
+                        f"（当前截止 {effective_end}）；旧轮保持原状已记账至 {last}，"
+                        "缺数据已停止该标的记账，未以旧价格推进"
+                    ),
+                }
+            if not dry_run:
+                destination = archive_round(output_dir, archive_dir, ticker)
+                _reset_symbol_start_date(configs_dir, ticker)
+                print(
+                    f"[改本金] {ticker} 旧轮已归档至 {destination}，"
+                    f"自 {switch_day or '下一有效交易日'} 以新本金另起一轮"
+                )
+            state = None
+            round_start = switch_day
+
+    if state is None and round_start is None:
+        # 新轮（首次运行或退出后恢复）：统一自下一未记账交易日起算。
+        archived_last = _latest_archived_last_date(archive_dir, ticker)
+        if archived_last is not None:
+            switch_day = _next_trading_day(trading_dates, archived_last)
+            if switch_day is None or switch_day > effective_end:
+                if archived_last >= target:
+                    # 目标日已在归档轮完成：同日不重开，恢复推迟至下一未记账交易日。
+                    return {
+                        "ticker": ticker,
+                        "status": "SKIPPED",
+                        "reason": (
+                            f"目标日 {target} 已在归档轮记账（截至 {archived_last}）；"
+                            "恢复自下一未记账交易日起生效，本日不重开"
+                        ),
+                        "last_processed_date": archived_last,
+                    }
+                return {
+                    "ticker": ticker,
+                    "status": "OK",
+                    "round_start": None,
+                    "last_processed_date": archived_last,
+                    "processed_dates": [],
+                    "complete": False,
+                    "lag_note": (
+                        f"恢复生效日 {switch_day or '（下一未记账交易日）'} 行情未齐备"
+                        f"（当前截止 {effective_end}）；历史已记账至 {archived_last}，"
+                        "start_date 保持 null 待数据齐备另起"
+                    ),
+                }
+            round_start = switch_day
+        elif effective_end < target:
+            # 首次正式运行：目标日的标的及基准日线齐备后才以目标日起算建账；
+            # 缺目标日数据不提前起算或建账，start_date 保持 null。
+            return {
+                "ticker": ticker,
+                "status": "NO_DATA",
+                "reason": (
+                    f"行情截止 {data_end} 早于目标交易日 {target}；"
+                    "新轮不起算不建账，start_date 保持 null"
+                ),
+                "effective_end": effective_end,
+            }
+        else:
+            round_start = target
 
     gate = assess_corporate_actions_gate(
         bundle.metadata["corporate_actions_as_of"],
@@ -264,16 +380,13 @@ def run_symbol_round(
             "effective_end": effective_end,
         }
 
-    if round_start is None:
-        # 首次正式运行：取当前目标交易日作为本轮起算日并回写标的配置；
-        # 若该标的数据滞后于目标日，则从首个有数据的交易日起算，补齐后可续跑。
-        round_start = min(target, effective_end)
-        if not dry_run:
-            path = Path(config["configs_dir"]) / f"{ticker}.json"
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            payload["start_date"] = round_start
-            save_json_file(payload, path)
-        symbol_config = {**symbol_config, "start_date": round_start}
+    if state is None and not dry_run:
+        # 起算日决策已定（首次起算=目标日 / 恢复或改本金=下一未记账交易日）且回写。
+        path = configs_dir / f"{ticker}.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["start_date"] = round_start
+        save_json_file(payload, path)
+    symbol_config = {**symbol_config, "start_date": round_start}
     if effective_end < round_start:
         return {
             "ticker": ticker,
@@ -435,7 +548,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"[运行失败] {exc}", file=sys.stderr)
         return 2
-    if any(result["status"] in ("FAILED", "BLOCKED") for result in outcome["results"]):
+    # 任何 active 标的未完成目标日（失败/门禁/缺数据/滞后）都返回非零，
+    # 已完成（OK 且 complete 或 SKIPPED）才返回 0。
+    if outcome["incomplete"]:
         return 2
     return 0
 

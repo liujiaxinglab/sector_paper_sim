@@ -599,7 +599,19 @@ def build_and_save_summary(
         ledger.ticker for ledger in ledgers if ledger.last_processed_date != target
     ]
     missing_ledgers = sorted(set(watchlist["active"]) - {l.ticker for l in ledgers})
-    incomplete = sorted(set(incomplete) | set(missing_ledgers))
+    # 退出后恢复等场景：目标日已由最近归档轮完成（恢复自下一未记账交易日生效），
+    # 不误报未完成；归档轮序列按归档顺序排列，同标的最后一轮即最近一轮。
+    latest_archived: dict[str, SymbolLedger] = {}
+    for ledger in archived_ledgers:
+        latest_archived[ledger.ticker] = ledger
+    still_missing = [
+        ticker for ticker in missing_ledgers
+        if not (
+            ticker in latest_archived
+            and (latest_archived[ticker].last_processed_date or "") >= target
+        )
+    ]
+    incomplete = sorted(set(incomplete) | set(still_missing))
 
     generated = (now or None)
     generated_text = generated.isoformat(timespec="seconds") if generated is not None else ""
@@ -608,7 +620,8 @@ def build_and_save_summary(
         "# sector_paper_sim 组合总账",
         "",
         f"- 目标交易日 {target}",
-        f"- 在跟 active 标的 {len(watchlist['active'])} 只，其中已入账 {len(ledgers)} 只",
+        f"- 在跟 active 标的 {len(watchlist['active'])} 只，"
+        f"其中已入账 {len(watchlist['active']) - len(incomplete)} 只",
         f"- 生成时间 {generated_text}",
     ]
     if incomplete:

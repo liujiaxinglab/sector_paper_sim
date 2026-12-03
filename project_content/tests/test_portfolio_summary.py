@@ -492,6 +492,7 @@ def test_summary_a_range_grid_uses_grid_reference(sim_env):
 
 def test_summary_lagged_totals_use_actual_date(sim_env):
     """全部标的行情滞后时，总资产/市值按实际记账日输出，不出现矛盾的 0.00。"""
+    cli_run(sim_env, as_of=DAYS[2])  # 先正常初始化两日至 12-02
     (sim_env["tdx"] / ACTIVE_A / "20261204_150000.csv").write_text(
         bar_rows(FULL_DATES[:-2]), encoding="utf-8"
     )

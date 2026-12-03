@@ -21,6 +21,7 @@ from src.data_loader import (
     load_trade_calendar,
     load_watchlist,
     regime_streak_days,
+    resolve_coverage_as_of,
 )
 
 
@@ -227,6 +228,180 @@ def test_gate_blocks_ledger_gap_and_effective_provisional_events(tmp_path: Path)
     gate = assess_corporate_actions_gate("2026-12-02", "2026-12-02", ledger.unverified_events)
     assert not gate["allowed"]
     gate = assess_corporate_actions_gate("2026-12-02", "2026-11-30", ledger.unverified_events)
+    assert gate["allowed"]
+
+
+# ---------------------------------------------------------------- coverage_by_symbol
+
+
+def test_ledger_coverage_by_symbol_optional_field(tmp_path: Path) -> None:
+    # 旧台账无逐标的覆盖字段：空字典兼容口径。
+    legacy = load_corporate_actions_ledger(_ledger(tmp_path))
+    assert legacy.coverage_by_symbol == {}
+    # 有逐标的字段：解析为 ISO 日期。
+    path = _ledger(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["coverage_by_symbol"] = {"512400.SH": "2026-12-01", "159330.SZ": "2026-12-02"}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    ledger = load_corporate_actions_ledger(path)
+    assert ledger.coverage_by_symbol == {"512400.SH": "2026-12-01", "159330.SZ": "2026-12-02"}
+    write_json(tmp_path / "bad.json", {
+        "schema_version": "2.0.0", "as_of": "2026-12-02",
+        "cash_dividends_by_symbol": {}, "splits_by_symbol": {},
+        "coverage_by_symbol": {"512400.SH": "20261201"},
+    })
+    with pytest.raises(ValueError, match="coverage_by_symbol"):
+        load_corporate_actions_ledger(tmp_path / "bad.json")
+
+
+def test_resolve_coverage_uses_earliest_needed_symbol_or_none():
+    from src.data_loader import CorporateActionsLedger
+
+    ledger = CorporateActionsLedger(
+        schema_version="2.0.0", as_of="2026-12-02",
+        coverage_by_symbol={},
+        cash_dividends_by_symbol={}, splits_by_symbol={}, unverified_events=[],
+    )
+    # 旧台账无逐标的字段：沿用全局 as_of 兼容口径。
+    assert resolve_coverage_as_of(ledger, ["159330.SZ", "512400.SH"]) == "2026-12-02"
+    covered = CorporateActionsLedger(
+        schema_version="2.0.0", as_of="2026-12-02",
+        coverage_by_symbol={"159330.SZ": "2026-12-02", "512400.SH": "2026-12-01"},
+        cash_dividends_by_symbol={}, splits_by_symbol={}, unverified_events=[],
+    )
+    # 取本标的与基准两者较早的真实覆盖截止日。
+    assert resolve_coverage_as_of(covered, ["159330.SZ", "512400.SH"]) == "2026-12-01"
+    partial = CorporateActionsLedger(
+        schema_version="2.0.0", as_of="2026-12-02",
+        coverage_by_symbol={"159330.SZ": "2026-12-02"},
+        cash_dividends_by_symbol={}, splits_by_symbol={}, unverified_events=[],
+    )
+    # 已有逐标的字段但所需标的缺失：不以全局日期冒充覆盖。
+    assert resolve_coverage_as_of(partial, ["159330.SZ", "512400.SH"]) is None
+
+
+def test_gate_blocks_when_needed_symbol_coverage_missing() -> None:
+    gate = assess_corporate_actions_gate(None, "2026-12-02", [])
+    assert not gate["allowed"]
+    assert any("逐标的" in reason for reason in gate["reasons"])
+
+
+def _bundle_env(tmp_path: Path, ledger_payload: dict) -> Path:
+    """Minimal synthetic bundle environment for load_market_bundle metadata checks."""
+    benchmark, symbol = "159330.SZ", "512880.SH"
+    dates = ["2026-12-01", "2026-12-02"]
+    for sym in (benchmark, symbol):
+        sym_dir = tmp_path / "tdx" / sym
+        sym_dir.mkdir(parents=True, exist_ok=True)
+        (sym_dir / "20261202_150000.csv").write_text(
+            "date,open,high,low,close,amount,volume\n"
+            + "".join(f"{d},1.0,1.1,0.9,1.0,100,100\n" for d in dates),
+            encoding="utf-8",
+        )
+    (tmp_path / "cal").mkdir(exist_ok=True)
+    (tmp_path / "cal" / "20261202_120000.csv").write_text(
+        "calendar_date,is_trading_day\n2026-12-01,1\n2026-12-02,1\n",
+        encoding="utf-8",
+    )
+    write_json(tmp_path / "regime.json", {"schema_version": "3.0.0", "records_by_symbol": {}})
+    write_json(tmp_path / "ledger.json", ledger_payload)
+    write_json(
+        tmp_path / "sim_config.json",
+        {
+            "benchmark": benchmark,
+            "upstream_paths": {
+                "tdx_daily_dir": str(tmp_path / "tdx"),
+                "trade_calendar_dir": str(tmp_path / "cal"),
+                "corporate_actions_ledger_file": str(tmp_path / "ledger.json"),
+                "regime_history_file": str(tmp_path / "regime.json"),
+                "watchlist_file": str(tmp_path / "watchlist.json"),
+            },
+            "account_defaults": {
+                "initial_capital": 100000.0, "lot_size": 100,
+                "commission_rate": 0.00005, "min_commission": 0.1,
+                "stamp_duty_rate": 0.0, "dividend_reinvest": True,
+            },
+            "strategies": {},
+        },
+    )
+    return tmp_path / "sim_config.json"
+
+
+def _ledger_payload(coverage=None, provisional_for=None) -> dict:
+    payload = {
+        "schema_version": "2.0.0",
+        "as_of": "2026-12-02",
+        "cash_dividends_by_symbol": {"159330.SZ": [], "512880.SH": []},
+        "splits_by_symbol": {"159330.SZ": [], "512880.SH": []},
+    }
+    if coverage is not None:
+        payload["coverage_by_symbol"] = coverage
+    if provisional_for is not None:
+        payload["splits_by_symbol"][provisional_for] = [
+            {"effective_date": "2026-12-01", "factor": 2.0,
+             "event_status": "PROVISIONAL", "source_class": "manual"}
+        ]
+    return payload
+
+
+def test_bundle_gate_uses_per_symbol_coverage_for_needed_symbols(tmp_path: Path) -> None:
+    # 所需标的覆盖 12-01、全局 as_of 12-02：有效覆盖取较早的 12-01。
+    config_path = _bundle_env(
+        tmp_path,
+        _ledger_payload(coverage={"512880.SH": "2026-12-01", "159330.SZ": "2026-12-02"}),
+    )
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["corporate_actions_as_of"] == "2026-12-01"
+    assert bundle.metadata["corporate_actions_ledger_as_of"] == "2026-12-02"
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"], "2026-12-02",
+        bundle.metadata["unverified_corporate_action_events"],
+    )
+    assert not gate["allowed"], "12-02 不能在覆盖仅到 12-01 时记账"
+
+    # 逐标的字段缺基准：不以全局日期冒充覆盖。
+    config_path = _bundle_env(
+        tmp_path, _ledger_payload(coverage={"512880.SH": "2026-12-02"}),
+    )
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["corporate_actions_as_of"] is None
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"], "2026-12-02", [],
+    )
+    assert not gate["allowed"]
+
+    # 无逐标的字段：沿用全局 as_of 兼容口径。
+    config_path = _bundle_env(tmp_path, _ledger_payload())
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["corporate_actions_as_of"] == "2026-12-02"
+
+
+def test_bundle_unverified_events_filtered_to_needed_symbols(tmp_path: Path) -> None:
+    # 其他标的（如 archived 512400.SH）的未确认权益事件不阻断本标的。
+    config_path = _bundle_env(
+        tmp_path,
+        {
+            "schema_version": "2.0.0",
+            "as_of": "2026-12-02",
+            "cash_dividends_by_symbol": {
+                "159330.SZ": [], "512880.SH": [], "512400.SH": [],
+            },
+            "splits_by_symbol": {
+                "159330.SZ": [], "512880.SH": [], "512400.SH": [
+                    {"effective_date": "2026-12-01", "factor": 2.0,
+                     "event_status": "PROVISIONAL", "source_class": "manual"}
+                ],
+            },
+        },
+    )
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["unverified_corporate_action_events"] == [], (
+        "只保留本标的与基准的未确认权益事件"
+    )
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"], "2026-12-02",
+        bundle.metadata["unverified_corporate_action_events"],
+    )
     assert gate["allowed"]
 
 

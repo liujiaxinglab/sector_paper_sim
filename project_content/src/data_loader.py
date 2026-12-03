@@ -532,10 +532,15 @@ def regime_streak_days(
 
 @dataclass(frozen=True)
 class CorporateActionsLedger:
-    """Normalized and validated QuantData corporate-actions ledger."""
+    """Normalized and validated QuantData corporate-actions ledger.
+
+    coverage_by_symbol 为 6t02 引入的逐标的权益覆盖截止日；旧台账无该字段时为
+    空字典，消费方退回全局 as_of 兼容口径。
+    """
 
     schema_version: str
     as_of: str
+    coverage_by_symbol: dict[str, str]
     cash_dividends_by_symbol: dict[str, list[dict[str, Any]]]
     splits_by_symbol: dict[str, list[dict[str, Any]]]
     unverified_events: list[dict[str, Any]]
@@ -554,6 +559,20 @@ def load_corporate_actions_ledger(
             f"in {path}; expected {CORPORATE_ACTIONS_SCHEMA_VERSION!r}"
         )
     as_of = _normalize_iso_date(payload.get("as_of"), "corporate_actions.as_of")
+
+    raw_coverage = payload.get("coverage_by_symbol")
+    coverage_by_symbol: dict[str, str] = {}
+    if raw_coverage is not None:
+        if not isinstance(raw_coverage, Mapping):
+            raise ValueError(
+                f"Invalid 'coverage_by_symbol' object in {path}; expected symbol->YYYY-MM-DD"
+            )
+        for raw_symbol, raw_date in raw_coverage.items():
+            if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+                raise ValueError(f"Invalid symbol key in coverage_by_symbol: {raw_symbol!r}")
+            coverage_by_symbol[raw_symbol.strip()] = _normalize_iso_date(
+                raw_date, f"coverage_by_symbol[{raw_symbol}]"
+            )
 
     dividends_raw = payload.get("cash_dividends_by_symbol")
     splits_raw = payload.get("splits_by_symbol")
@@ -651,6 +670,7 @@ def load_corporate_actions_ledger(
     return CorporateActionsLedger(
         schema_version=schema_version,
         as_of=as_of,
+        coverage_by_symbol=coverage_by_symbol,
         cash_dividends_by_symbol=parse_symbol_map(dividends_raw, event_kind="dividend"),
         splits_by_symbol=parse_symbol_map(splits_raw, event_kind="split"),
         unverified_events=sorted(
@@ -659,19 +679,43 @@ def load_corporate_actions_ledger(
     )
 
 
+def resolve_coverage_as_of(
+    ledger: CorporateActionsLedger, symbols: Sequence[str],
+) -> str | None:
+    """按所需标的解析权益覆盖截止日（问题1 口径）。
+
+    - 台账无逐标的覆盖字段（旧台账）：沿用全局 as_of 兼容口径；
+    - 有逐标的字段但所需标的缺失：返回 None，不以全局日期冒充覆盖；
+    - 否则取所需标的（本标的与基准）中较早的真实覆盖截止日。
+    """
+    if not ledger.coverage_by_symbol:
+        return ledger.as_of
+    if any(sym not in ledger.coverage_by_symbol for sym in symbols):
+        return None
+    return min(ledger.coverage_by_symbol[sym] for sym in symbols)
+
+
 def assess_corporate_actions_gate(
-    as_of: str,
+    as_of: str | None,
     target_date: str,
     unverified_events: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Shared hard gate for ledger coverage and effective unverified events."""
-    resolved_as_of = _normalize_iso_date(as_of, "corporate_actions.as_of")
-    resolved_target = _normalize_iso_date(target_date, "corporate_actions.target_date")
+    """Shared hard gate for ledger coverage and effective unverified events.
+
+    as_of 为 None 表示台账已有逐标的覆盖字段但缺少所需标的，不以全局日期冒充覆盖。
+    """
     reasons: list[str] = []
-    if resolved_target > resolved_as_of:
+    resolved_target = _normalize_iso_date(target_date, "corporate_actions.target_date")
+    if as_of is None:
         reasons.append(
-            f"公司行为台账覆盖截止 {resolved_as_of} 早于目标交易日 {resolved_target}"
+            "台账逐标的权益覆盖缺失（coverage_by_symbol 无所需标的），不以全局覆盖日期冒充"
         )
+    else:
+        resolved_as_of = _normalize_iso_date(as_of, "corporate_actions.as_of")
+        if resolved_target > resolved_as_of:
+            reasons.append(
+                f"公司行为台账覆盖截止 {resolved_as_of} 早于目标交易日 {resolved_target}"
+            )
     active_unverified: list[dict[str, Any]] = []
     for raw_event in unverified_events or []:
         effective_date = _normalize_iso_date(
@@ -689,7 +733,7 @@ def assess_corporate_actions_gate(
     return {
         "allowed": not reasons,
         "target_date": resolved_target,
-        "as_of": resolved_as_of,
+        "as_of": as_of,
         "reasons": reasons,
         "unverified_events": active_unverified,
     }
@@ -981,8 +1025,15 @@ def load_market_bundle(
         "calendar_file": str(calendar_file),
         "calendar_start_date": all_calendar_rows[0],
         "calendar_end_date": all_calendar_rows[-1],
-        "corporate_actions_as_of": ledger.as_of,
-        "unverified_corporate_action_events": [dict(event) for event in ledger.unverified_events],
+        # 问题1：门禁覆盖取本标的与基准较早的真实逐标的覆盖截止日；台账无逐标的
+        # 字段时退回全局 as_of；有所需标的缺失时为 None（不以全局日期冒充覆盖）。
+        "corporate_actions_as_of": resolve_coverage_as_of(ledger, symbols),
+        "corporate_actions_ledger_as_of": ledger.as_of,
+        "corporate_actions_coverage_by_symbol": dict(ledger.coverage_by_symbol),
+        # 只保留本标的与基准的未确认权益事件，其他标的（含 archived）不阻断。
+        "unverified_corporate_action_events": [
+            dict(event) for event in ledger.unverified_events if event.get("symbol") in symbols
+        ],
         "regime_history_file": str(regime_history_file),
         "source_files": {
             sym: str(bars[sym].attrs.get("source_csv", "")) for sym in symbols
