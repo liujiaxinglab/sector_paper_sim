@@ -1,32 +1,22 @@
-"""Unified daily entry: loop active symbols, account each independently (V4).
+"""Minimal daily runner for sector_paper_sim V4.
 
-运行底线（V4 保留）：同日不重复记账；目标日真实日线齐备（缺数据停止该标的记账，
-不以旧价格推进）；分红拆股准确
-（公司行为台账门禁保留）。退出/恢复/改本金按轮归档 archive_dir/rounds/<ticker>/，
-不造卖单、不倒改历史；组合资金增减不算盈亏。
-
-6t06r1 集中整改口径：
-- 新轮 start_date=null 时，目标日的标的及基准日线、相关权益覆盖齐备后才以目标日
-  起算回写配置并建账；缺目标日数据保持 null 不提前起算。
-- 已完成交易日的退出、恢复、新增或改本金统一从下一未记账交易日起生效；同日重复
-  执行不归档旧轮、不重开、不覆盖该日已完成收益；下一有效日数据齐备再冻结/归档
-  旧轮、以新本金另起一轮。
-- 任何 active 标的未完成目标日，CLI 返回非零。
+The summary CSV is the sealed-date frontier. Each new trading day is preflighted
+for every active symbol before any ledger is written. The runner then advances
+one day at a time and never rewrites a sealed date.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 import shutil
 import sys
+import tempfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 if not __package__:
-    # Support invocation by absolute script path from any working directory.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.data_loader import (
@@ -49,6 +39,7 @@ from src.reporter import (
     load_state_json,
     nav_rows,
     read_csv_rows,
+    render_csv,
     save_daily_snapshot,
     save_json_file,
     save_latest_report,
@@ -56,7 +47,6 @@ from src.reporter import (
 )
 
 CHINA_TZ = timezone(timedelta(hours=8))
-
 SYMBOL_CONFIG_ORDER = (
     "ticker", "start_date", "initial_capital", "commission_rate",
     "min_commission", "stamp_duty_rate", "lot_size", "dividend_reinvest",
@@ -70,37 +60,41 @@ def _beijing_now() -> datetime:
 def resolve_target_date(
     as_of: str | None, trading_dates: Sequence[str], now: datetime,
 ) -> str:
-    """Pick the latest trading date not later than today or the requested as-of date."""
+    """Resolve the latest BS-01 trading date not later than the requested date."""
     today = now.date().isoformat()
-    if as_of is not None:
-        try:
-            parsed = date.fromisoformat(as_of)
-            if parsed.isoformat() != as_of:
-                raise ValueError
-        except ValueError as exc:
-            raise ValueError(f"--as-of requires a valid YYYY-MM-DD date, got {as_of!r}") from exc
-        candidates = [day for day in trading_dates if day <= as_of]
-        if not candidates:
-            raise ValueError(f"--as-of {as_of} precedes the loaded BS-01 calendar")
-    else:
-        candidates = [day for day in trading_dates if day <= today]
-        if not candidates:
-            raise ValueError("BS-01 calendar has no trading day on or before today")
+    cutoff = as_of or today
+    try:
+        parsed = date.fromisoformat(cutoff)
+        if parsed.isoformat() != cutoff:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError(f"日期必须为 YYYY-MM-DD，实际为 {cutoff!r}") from exc
+    candidates = [day for day in trading_dates if day <= cutoff]
+    if not candidates:
+        raise ValueError(f"BS-01 日历中没有 {cutoff} 及之前的交易日")
     return candidates[-1]
 
 
-def _round_artifacts_exist(symbol_dir: Path) -> bool:
-    return any(
-        (symbol_dir / name).is_file()
-        for name in ("state.json", "nav_daily.csv", "trades.csv", "nav_latest.md")
-    ) or any((symbol_dir / "history").glob("nav_????????.md"))
+def _read_sealed_date(output_dir: Path) -> str | None:
+    """Read the last sealed date from summary_daily.csv."""
+    rows = read_csv_rows(output_dir / "summary_daily.csv", SUMMARY_DAILY_COLUMNS)
+    if not rows:
+        return None
+    sealed = rows[-1].get("date", "")
+    try:
+        if date.fromisoformat(sealed).isoformat() != sealed:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError(f"summary_daily.csv 最后一行日期非法: {sealed!r}") from exc
+    return sealed
 
 
 def archive_round(output_dir: Path, archive_dir: Path, ticker: str) -> Path | None:
-    """Move output_dir/<ticker>/ into archive_dir/rounds/<ticker>/<start>_<end>[_seq]/."""
+    """Move a symbol's whole current round to a unique flat archive directory."""
     source = output_dir / ticker
-    if not source.is_dir() or not _round_artifacts_exist(source):
+    if not source.is_dir() or not any(source.iterdir()):
         return None
+
     state_path = source / "state.json"
     if state_path.is_file():
         state = load_state_json(state_path)
@@ -108,163 +102,102 @@ def archive_round(output_dir: Path, archive_dir: Path, ticker: str) -> Path | No
         end = str(state.get("last_processed_date") or start)
     else:
         start = end = "unknown"
-    rounds_dir = archive_dir / "rounds" / ticker
+
+    rounds_dir = archive_dir / "rounds"
     rounds_dir.mkdir(parents=True, exist_ok=True)
-    base = f"{start}_{end}"
+    base = f"{ticker}_{start}_{end}"
     destination = rounds_dir / base
     sequence = 2
     while destination.exists():
-        destination = rounds_dir / f"{base}-{sequence}"
+        destination = rounds_dir / f"{base}_{sequence}"
         sequence += 1
     shutil.move(str(source), str(destination))
     return destination
 
 
 def _reset_symbol_start_date(configs_dir: Path, ticker: str) -> None:
-    """Exit/capital-change bookkeeping: the next activation starts a fresh round."""
     path = configs_dir / f"{ticker}.json"
     if not path.is_file():
         return
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("start_date") is None:
-        return
     payload["start_date"] = None
     save_json_file(payload, path)
 
 
-ARCHIVED_ROUND_NAME_PATTERN = re.compile(
-    r"^\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}(?:-\d+)?$"
-)
+def _write_symbol_config(
+    configs_dir: Path, ticker: str, config: Mapping[str, Any], start_date: str,
+) -> None:
+    payload = {key: config[key] for key in SYMBOL_CONFIG_ORDER}
+    payload["start_date"] = start_date
+    save_json_file(payload, configs_dir / f"{ticker}.json")
 
 
-def _latest_archived_last_date(archive_dir: Path, ticker: str) -> str | None:
-    """最近一次归档轮的最后记账日（退出/恢复后据此从下一未记账交易日另起）。"""
-    rounds_dir = archive_dir / "rounds" / ticker
-    if not rounds_dir.is_dir():
-        return None
-    best: str | None = None
-    for round_dir in sorted(rounds_dir.iterdir()):
-        if not round_dir.is_dir() or not ARCHIVED_ROUND_NAME_PATTERN.fullmatch(round_dir.name):
-            continue
-        state_path = round_dir / "state.json"
-        if not state_path.is_file():
-            continue
-        state = load_state_json(state_path)
-        last = state.get("last_processed_date")
-        if isinstance(last, str) and (best is None or last > best):
-            best = last
-    return best
-
-
-def _next_trading_day(trading_dates: Sequence[str], after: str) -> str | None:
-    """First BS-01 trading date strictly after ``after`` (None when unavailable)."""
-    return next((day for day in trading_dates if day > after), None)
-
-
-def _peer_target_coverage(
-    output_dir: Path, archive_dir: Path, ticker: str, target: str,
-) -> str:
-    """在跟标的对目标日的覆盖状态：covered / lagging / new（无账本历史的全新标的）。
-
-    不以 configs/<ticker>.json 是否存在判定 lagging：用户预建或自动落盘的配置
-    本身不代表已有账本历史，避免预建配置或同日重跑把完成日误翻转为未完成。
-    """
-    symbol_dir = output_dir / ticker
-    state_path = symbol_dir / "state.json"
-    if state_path.is_file():
-        last = load_state_json(state_path).get("last_processed_date")
-        if isinstance(last, str) and last >= target:
-            return "covered"
-        return "lagging"
-    if symbol_dir.is_dir() and _round_artifacts_exist(symbol_dir):
-        return "lagging"
-    archived_last = _latest_archived_last_date(archive_dir, ticker)
-    if archived_last is not None:
-        return "covered" if archived_last >= target else "lagging"
-    return "new"
-
-
-def _summary_marks_day_incomplete(output_dir: Path, target: str) -> bool:
-    """summary_latest.md 是否明确记录目标日为未完整记账（临时总账）。"""
-    summary_path = output_dir / "summary_latest.md"
-    if not summary_path.is_file():
-        return False
-    text = summary_path.read_text(encoding="utf-8")
-    return f"- 目标交易日 {target}" in text and "**总账不完整**" in text
-
-
-def _summary_has_date(output_dir: Path, target: str) -> bool:
-    """summary_daily.csv 是否已存在目标日的组合记账行。"""
-    summary_csv = output_dir / "summary_daily.csv"
-    if not summary_csv.is_file():
-        return False
-    rows = read_csv_rows(summary_csv, SUMMARY_DAILY_COLUMNS)
-    return any(row.get("date") == target for row in rows)
-
-
-def _portfolio_day_completed(
-    output_dir: Path, archive_dir: Path, active: Sequence[str], target: str,
-) -> bool:
-    """目标日组合记账是否已完成（区别于未完整记账的临时总账）。
-
-    以现有 state.json / output/<ticker> 账本 / 归档轮检查点 / summary_latest.md /
-    summary_daily.csv 为口径，不以 configs/<ticker>.json 是否存在作为 lagging 依据：
-    - 若 summary_latest.md 明确标记目标日为「总账不完整」（如首次运行部分标的
-      BLOCKED/NO_DATA 形成的临时总账），返回 False，确保补齐后可正常起算完善；
-    - 否则，全部已有账本历史的在跟标的检查点均已达目标日（且至少存在一个此类标的，
-      或全量退出切换时 summary_daily.csv 已有目标日记录），即视为目标日已完成。
-    """
-    if _summary_marks_day_incomplete(output_dir, target):
-        return False
-    peers = [
-        _peer_target_coverage(output_dir, archive_dir, ticker, target)
-        for ticker in active
-    ]
-    established = [c for c in peers if c != "new"]
-    if established:
-        return all(c == "covered" for c in established)
-    return _summary_has_date(output_dir, target)
-
-
-def ensure_symbol_config(
-    configs_dir: Path, ticker: str, defaults: Mapping[str, Any], *, dry_run: bool,
+def _preflight_all_days(
+    config: Mapping[str, Any],
+    active: Sequence[str],
+    days: Sequence[str],
 ) -> dict[str, Any]:
-    """Load the per-symbol config, auto-creating it from shared defaults when missing."""
-    path = configs_dir / f"{ticker}.json"
-    config = load_symbol_config(configs_dir, ticker, defaults)
-    if not path.is_file() and not dry_run:
-        save_json_file(
-            {key: config[key] for key in SYMBOL_CONFIG_ORDER}, path
-        )
-    return config
+    """Load all active bundles and validate every day before writing any runtime file."""
+    bundles: dict[str, Any] = {}
+    failures: list[str] = []
+    for ticker in active:
+        bundle = load_market_bundle(config, ticker)
+        bundles[ticker] = bundle
+        symbol_frame = bundle.bars[ticker]
+        benchmark_frame = bundle.bars[bundle.benchmark]
+        for symbol_name, frame in ((ticker, symbol_frame), (bundle.benchmark, benchmark_frame)):
+            invalid_ohlc = (
+                (frame["low"] > frame[["open", "close"]].min(axis=1))
+                | (frame["high"] < frame[["open", "close"]].max(axis=1))
+                | (frame["high"] < frame["low"])
+            )
+            if bool(invalid_ohlc.any()):
+                bad_date = str(frame.loc[invalid_ohlc, "date"].iloc[0])
+                failures.append(f"{symbol_name}: OHLC 区间非法 {bad_date}")
+        symbol_dates = set(symbol_frame["date"].astype(str))
+        benchmark_dates = set(benchmark_frame["date"].astype(str))
+        for day in days:
+            if day not in symbol_dates:
+                failures.append(f"{ticker}: 缺少 {day} 日线")
+            if day not in benchmark_dates:
+                failures.append(f"{bundle.benchmark}: {ticker} 所需基准缺少 {day} 日线")
+            gate = assess_corporate_actions_gate(
+                bundle.metadata.get("corporate_actions_as_of"),
+                day,
+                bundle.metadata.get("unverified_corporate_action_events", []),
+            )
+            if not gate["allowed"]:
+                failures.extend(f"{ticker}: {reason}" for reason in gate["reasons"])
+    if failures:
+        detail = "\n".join(f"- {item}" for item in failures)
+        raise ValueError("跑前全检未通过；本次运行没有写入任何账本：\n" + detail)
+    return bundles
 
 
-def _committed_rows(output_dir: Path, state: Mapping[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Read published ledger rows through the checkpoint and verify the frontier matches state."""
+def _committed_rows(
+    symbol_dir: Path, state: Mapping[str, Any],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Read the prior round's CSV rows and verify its checkpoint frontier."""
     through = state.get("last_processed_date")
     if through is None:
         return [], []
-    stored_nav = read_csv_rows(output_dir / "nav_daily.csv", NAV_CSV_COLUMNS)
-    stored_trades = read_csv_rows(output_dir / "trades.csv", TRADES_CSV_COLUMNS)
-    nav = [row for row in stored_nav if row["date"] <= through]
-    trades = [row for row in stored_trades if row["date"] <= through]
-    if len(nav) < len(ACCOUNT_IDS):
-        raise ValueError(
-            f"nav_daily.csv does not cover checkpoint date {through}; "
-            "归档旧轮或使用 --from-scratch 重放"
-        )
+    nav = [
+        row for row in read_csv_rows(symbol_dir / "nav_daily.csv", NAV_CSV_COLUMNS)
+        if row["date"] <= through
+    ]
+    trades = [
+        row for row in read_csv_rows(symbol_dir / "trades.csv", TRADES_CSV_COLUMNS)
+        if row["date"] <= through
+    ]
     frontier = {row["account"]: row for row in nav if row["date"] == through}
     if set(frontier) != set(ACCOUNT_IDS):
-        raise ValueError(
-            f"nav_daily.csv is missing account rows for checkpoint date {through}"
-        )
-    for account_id, row in frontier.items():
-        saved = state["accounts"][account_id]
+        raise ValueError(f"{symbol_dir}: nav_daily.csv 未完整覆盖检查点 {through}")
+    for account, row in frontier.items():
+        saved = state["accounts"][account]
         for key in ("cash", "equity", "nav", "peak_equity", "max_drawdown"):
-            if float(row[key]) != saved[key]:
+            if abs(float(row[key]) - float(saved[key])) > 1e-8:
                 raise ValueError(
-                    f"nav_daily.csv frontier disagrees with state.json for {account_id} "
-                    f"on {through}; 归档旧轮或使用 --from-scratch 重放"
+                    f"{symbol_dir}: {through} 的 nav_daily.csv 与 state.json 不一致 ({account}.{key})"
                 )
     return nav, trades
 
@@ -277,273 +210,101 @@ def _write_round_outputs(
     *,
     symbol_name: str,
 ) -> None:
-    days = engine.daily_results
-    first_day_number = engine.trading_days_processed - len(days) + 1
-    for number, day in enumerate(days, first_day_number):
+    """Publish one day's reports and ledgers, then save its state snapshot."""
+    for day in engine.daily_results:
         report = build_daily_report(
-            day, symbol=engine.symbol, symbol_name=symbol_name,
-            start_date=engine.start_date, trading_days=number,
+            day,
+            symbol=engine.symbol,
+            symbol_name=symbol_name,
+            start_date=engine.start_date,
+            trading_days=engine.trading_days_processed,
         )
         save_daily_snapshot(symbol_dir, day["date"], report)
-        if day is days[-1]:
-            save_latest_report(symbol_dir, report)
+        save_latest_report(symbol_dir, report)
+
     export_trades_csv(
-        (trade for day in days for trade in day["trades"]),
-        symbol_dir / "trades.csv", previous_rows=previous_trades,
+        (trade for day in engine.daily_results for trade in day["trades"]),
+        symbol_dir / "trades.csv",
+        previous_rows=previous_trades,
     )
     export_nav_daily_csv(
-        (row for day in days for row in nav_rows(day)),
-        symbol_dir / "nav_daily.csv", previous_rows=previous_nav,
+        (row for day in engine.daily_results for row in nav_rows(day)),
+        symbol_dir / "nav_daily.csv",
+        previous_rows=previous_nav,
     )
-    # The checkpoint is published last.
-    save_state_json(engine.export_state(), symbol_dir / "state.json")
+    state_payload = engine.export_state()
+    for day in engine.daily_results:
+        snapshot_path = symbol_dir / "states" / f"{day['date']}.json"
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        if snapshot_path.exists():
+            if load_state_json(snapshot_path) != state_payload:
+                raise ValueError(f"状态快照已存在且内容不同，拒绝覆盖: {snapshot_path}")
+        else:
+            save_state_json(state_payload, snapshot_path)
+    save_state_json(state_payload, symbol_dir / "state.json")
 
 
-def run_symbol_round(
+def _current_round_changes(
+    output_dir: Path,
+    active: Sequence[str],
+    symbol_configs: Mapping[str, Mapping[str, Any]],
+    sealed_date: str | None,
+) -> tuple[list[str], list[str]]:
+    """Return (inactive directories, active rounds requiring a fresh start)."""
+    active_set = set(active)
+    inactive = [
+        path.name for path in output_dir.iterdir()
+        if path.is_dir() and path.name not in active_set
+    ] if output_dir.is_dir() else []
+    reset: list[str] = []
+    for ticker in active:
+        symbol_dir = output_dir / ticker
+        state_path = symbol_dir / "state.json"
+        if not state_path.is_file():
+            if symbol_dir.is_dir() and any(symbol_dir.iterdir()):
+                raise ValueError(f"{ticker} 存在运行目录但缺少 state.json；请人工核对，不自动覆盖")
+            continue
+        state = load_state_json(state_path)
+        last = state.get("last_processed_date")
+        if sealed_date is not None and not last:
+            raise ValueError(
+                f"{ticker} 的 state.json 没有 last_processed_date，但组合总账已封存到 {sealed_date}"
+            )
+        if sealed_date is not None and last and last > sealed_date:
+            raise ValueError(
+                f"{ticker} 的标的账本已推进到 {last}，但组合总账只封存到 {sealed_date}；"
+                "请先核对账本，不自动覆盖"
+            )
+        if sealed_date is not None and last and last < sealed_date:
+            raise ValueError(
+                f"{ticker} 的标的账本只到 {last}，但组合总账已封存到 {sealed_date}；"
+                "请使用 --force-rebuild 核对后重算，不自动另起一轮"
+            )
+        configured_capital = float(symbol_configs[ticker]["initial_capital"])
+        saved_capital = float(state["initial_capital"])
+        if abs(configured_capital - saved_capital) > 1e-9:
+            reset.append(ticker)
+    return inactive, reset
+
+
+def _prepare_round_changes(
     config: Mapping[str, Any],
-    ticker: str,
-    target: str,
-    now: datetime,
-    *,
-    dry_run: bool,
-    from_scratch: bool,
-    portfolio_day_completed: bool = False,
-) -> dict[str, Any]:
-    """Account one active symbol through ``target``; missing data stops its ledger."""
-    defaults = config["account_defaults"]
+    inactive: Sequence[str],
+    reset: Sequence[str],
+) -> None:
     output_dir = Path(config["output_dir"])
     archive_dir = Path(config["archive_dir"])
     configs_dir = Path(config["configs_dir"])
-    symbol_dir = output_dir / ticker
-    state = None
-    if not from_scratch and (symbol_dir / "state.json").is_file():
-        state = load_state_json(symbol_dir / "state.json")
-
-    # 先仅在内存读取配置，确认非「已完成日推迟新增」后再按需落盘自动配置。
-    symbol_config = load_symbol_config(configs_dir, ticker, defaults)
-    round_start: str | None = symbol_config.get("start_date")
-    if state is not None:
-        if state.get("schema_version") != ENGINE_SCHEMA_VERSION:
-            raise ValueError(
-                f"{ticker}: state.json schema {state.get('schema_version')!r} is not "
-                f"{ENGINE_SCHEMA_VERSION}; 归档旧轮后重建"
-            )
-        round_start = str(state["start_date"])
-    elif round_start is None and _round_artifacts_exist(symbol_dir):
-        # 无检查点的残缺轮：视为旧轮归档后另起。
-        if not dry_run:
-            destination = archive_round(output_dir, archive_dir, ticker)
-            print(f"[残缺轮] {ticker} 旧产物已归档至 {destination}")
-        round_start = None
-
-    bundle = load_market_bundle(config, ticker)
-    data_end = bundle.metadata["data_end_date"]
-    effective_end = min(target, data_end)
-    trading_dates = bundle.authoritative_trading_dates
-    # 改本金待执行的归档与 start_date 重置：推迟到公司行为门禁通过之后再执行，
-    # 门禁未过则一切轮次变更不发生。
-    pending_round_reset = False
-
-    if state is not None:
-        saved_capital = float(state["initial_capital"])
-        if abs(saved_capital - float(symbol_config["initial_capital"])) > 1e-9:
-            # 改本金：自下一未记账交易日起另起一轮，不算盈亏；目标日已完成或下一
-            # 有效日数据未齐备时推迟，不归档旧轮、不覆盖已完成收益。
-            last = state.get("last_processed_date")
-            if last is not None and last >= target:
-                return {
-                    "ticker": ticker,
-                    "status": "SKIPPED",
-                    "reason": (
-                        f"同日已完成（检查点 {last} >= 目标 {target}）；"
-                        "本金变更推迟至下一未记账交易日生效，本日不归档不重跑"
-                    ),
-                    "last_processed_date": last,
-                }
-            switch_day = _next_trading_day(trading_dates, last) if last else None
-            if last is not None and (switch_day is None or switch_day > effective_end):
-                return {
-                    "ticker": ticker,
-                    "status": "OK",
-                    "round_start": round_start,
-                    "last_processed_date": last,
-                    "processed_dates": [],
-                    "complete": False,
-                    "lag_note": (
-                        f"本金变更生效日 {switch_day or '（下一未记账交易日）'} 行情未齐备"
-                        f"（当前截止 {effective_end}）；旧轮保持原状已记账至 {last}，"
-                        "缺数据已停止该标的记账，未以旧价格推进"
-                    ),
-                }
-            if not dry_run:
-                pending_round_reset = True
-            state = None
-            round_start = switch_day
-
-    if state is None and round_start is None:
-        # 新轮（首次运行或退出后恢复）：统一自下一未记账交易日起算。
-        archived_last = _latest_archived_last_date(archive_dir, ticker)
-        if archived_last is not None:
-            switch_day = _next_trading_day(trading_dates, archived_last)
-            if switch_day is None or switch_day > effective_end:
-                if archived_last >= target:
-                    # 目标日已在归档轮完成：同日不重开，恢复推迟至下一未记账交易日。
-                    return {
-                        "ticker": ticker,
-                        "status": "SKIPPED",
-                        "reason": (
-                            f"目标日 {target} 已在归档轮记账（截至 {archived_last}）；"
-                            "恢复自下一未记账交易日起生效，本日不重开"
-                        ),
-                        "last_processed_date": archived_last,
-                    }
-                return {
-                    "ticker": ticker,
-                    "status": "OK",
-                    "round_start": None,
-                    "last_processed_date": archived_last,
-                    "processed_dates": [],
-                    "complete": False,
-                    "lag_note": (
-                        f"恢复生效日 {switch_day or '（下一未记账交易日）'} 行情未齐备"
-                        f"（当前截止 {effective_end}）；历史已记账至 {archived_last}，"
-                        "start_date 保持 null 待数据齐备另起"
-                    ),
-                }
-            round_start = switch_day
-        elif portfolio_day_completed:
-            # 目标日组合已完成记账：同日新增的无历史 active 标的推迟至下一
-            # 未记账交易日起算，不落盘自动配置、不建当日账本、不覆写已完成日组合历史。
-            return {
-                "ticker": ticker,
-                "status": "SKIPPED",
-                "reason": (
-                    f"目标日 {target} 组合已完成记账；新增标的推迟至下一未记账"
-                    "交易日起算，本日不建账"
-                ),
-                "last_processed_date": None,
-                "deferred_new": True,
-            }
-        elif effective_end < target:
-            # 首次正式运行：目标日的标的及基准日线齐备后才以目标日起算建账；
-            # 缺目标日数据不提前起算或建账，start_date 保持 null。
-            symbol_config = ensure_symbol_config(
-                configs_dir, ticker, defaults, dry_run=dry_run
-            )
-            return {
-                "ticker": ticker,
-                "status": "NO_DATA",
-                "reason": (
-                    f"行情截止 {data_end} 早于目标交易日 {target}；"
-                    "新轮不起算不建账，start_date 保持 null"
-                ),
-                "effective_end": effective_end,
-            }
-        else:
-            round_start = target
-
-    symbol_config = ensure_symbol_config(configs_dir, ticker, defaults, dry_run=dry_run)
-
-    gate = assess_corporate_actions_gate(
-        bundle.metadata["corporate_actions_as_of"],
-        effective_end,
-        bundle.metadata.get("unverified_corporate_action_events", []),
-    )
-    if not gate["allowed"]:
-        return {
-            "ticker": ticker,
-            "status": "BLOCKED",
-            "reasons": gate["reasons"],
-            "effective_end": effective_end,
-        }
-
-    if pending_round_reset:
-        # 门禁通过后才归档旧轮并清 start_date（归档不得早于 assess_corporate_actions_gate）。
+    for ticker in inactive:
         destination = archive_round(output_dir, archive_dir, ticker)
         _reset_symbol_start_date(configs_dir, ticker)
-        print(
-            f"[改本金] {ticker} 旧轮已归档至 {destination}，"
-            f"自 {round_start} 以新本金另起一轮"
-        )
-
-    if state is None and not dry_run:
-        # 起算日决策已定（首次起算=目标日 / 恢复或改本金=下一未记账交易日）且回写。
-        path = configs_dir / f"{ticker}.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        payload["start_date"] = round_start
-        save_json_file(payload, path)
-    symbol_config = {**symbol_config, "start_date": round_start}
-    if effective_end < round_start:
-        return {
-            "ticker": ticker,
-            "status": "NO_DATA",
-            "reason": f"行情截止 {data_end} 早于本轮起算日 {round_start}",
-            "effective_end": effective_end,
-        }
-
-    engine = SimulationEngine(
-        bundle, None if from_scratch else state,
-        start_date=round_start, symbol_config=symbol_config,
-    )
-    if state is not None and not from_scratch:
-        last = engine.last_processed_date
-        if last is not None and last >= effective_end:
-            if last >= target:
-                # SKIPPED 仅限真正同日已完成（检查点已达目标交易日）。
-                return {
-                    "ticker": ticker,
-                    "status": "SKIPPED",
-                    "reason": f"同日已完成（检查点 {last} >= 目标 {target}）",
-                    "last_processed_date": last,
-                }
-            # 数据滞后：已推进到行情截止但仍未达目标日，归为未完成并如实汇报。
-            return {
-                "ticker": ticker,
-                "status": "OK",
-                "round_start": round_start,
-                "last_processed_date": last,
-                "processed_dates": [],
-                "complete": False,
-                "lag_note": (
-                    f"行情/台账截止 {last}，早于目标 {target}；"
-                    "缺数据已停止该标的记账，未以旧价格推进"
-                ),
-            }
-        previous_nav, previous_trades = _committed_rows(symbol_dir, state)
-    else:
-        previous_nav, previous_trades = [], []
-
-    processed = engine.run(end_date=effective_end)
-    result = {
-        "ticker": ticker,
-        "status": "OK",
-        "round_start": round_start,
-        "last_processed_date": engine.last_processed_date,
-        "processed_dates": processed["processed_dates"],
-        "complete": engine.last_processed_date == target,
-    }
-    if engine.last_processed_date < target:
-        result["lag_note"] = (
-            f"行情/台账截止 {engine.last_processed_date}，早于目标 {target}；"
-            "缺数据已停止该标的记账，未以旧价格推进"
-        )
-    if dry_run:
-        for day in engine.daily_results:
-            accounts = day["accounts"]
-            print(
-                f"[DRY-RUN] {ticker} {day['date']} | "
-                + " ".join(f"{k} NAV {accounts[k]['nav']:.6f}" for k in ACCOUNT_IDS)
-            )
-        return result
-    _write_round_outputs(
-        symbol_dir, engine, previous_nav, previous_trades, symbol_name=_symbol_name(config, ticker)
-    )
-    return result
-
-
-def _symbol_name(config: Mapping[str, Any], ticker: str) -> str:
-    watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
-    return str(watchlist["symbols"].get(ticker, {}).get("name") or "")
+        if destination:
+            print(f"[退场归档] {ticker} -> {destination}")
+    for ticker in reset:
+        destination = archive_round(output_dir, archive_dir, ticker)
+        _reset_symbol_start_date(configs_dir, ticker)
+        if destination:
+            print(f"[新轮归档] {ticker} -> {destination}")
 
 
 def run_daily_sim(
@@ -551,112 +312,540 @@ def run_daily_sim(
     config_path: str | Path = DEFAULT_SIM_CONFIG_PATH,
     as_of: str | None = None,
     dry_run: bool = False,
-    from_scratch: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Loop active watchlist symbols, account each round, then publish the portfolio ledger."""
+    """Preflight, then advance every missing trading day in chronological order."""
     now = now or _beijing_now()
     config = load_sim_config(config_path)
     watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
     trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
     target = resolve_target_date(as_of, trading_dates, now)
 
-    configs_dir = Path(config["configs_dir"])
     output_dir = Path(config["output_dir"])
+    configs_dir = Path(config["configs_dir"])
     archive_dir = Path(config["archive_dir"])
-    portfolio_day_completed = _portfolio_day_completed(
-        output_dir, archive_dir, watchlist["active"], target
-    )
-    if not dry_run:
-        configs_dir.mkdir(parents=True, exist_ok=True)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (archive_dir / "rounds").mkdir(parents=True, exist_ok=True)
+    sealed_date = _read_sealed_date(output_dir)
 
-        # 退出 active 的标的：按最后记账资产冻结归档，不造卖单，不倒改历史。
-        # 目标日已完成记账的退出同日不归档、不清 start_date，留待下一未记账
-        # 交易日再归档冻结；组合汇总仍纳入该未归档退出标的的历史账本。
-        for existing in sorted(output_dir.iterdir()):
-            if existing.is_dir() and existing.name not in watchlist["active"]:
-                state_path = existing / "state.json"
-                if state_path.is_file():
-                    last = load_state_json(state_path).get("last_processed_date")
-                    if isinstance(last, str) and last >= target:
-                        print(
-                            f"[退出] {existing.name} 目标日 {target} 已完成记账，"
-                            "归档冻结推迟至下一未记账交易日"
-                        )
-                        continue
-                destination = archive_round(output_dir, archive_dir, existing.name)
-                if destination is not None:
-                    _reset_symbol_start_date(configs_dir, existing.name)
-                    print(f"[退出] {existing.name} 旧轮已归档至 {destination}")
+    if sealed_date is not None and target <= sealed_date:
+        print(f"该日期已封存，跳过：目标 {target}，已封存至 {sealed_date}")
+        return {
+            "target": target, "active": list(watchlist["active"]),
+            "results": [], "summary": None, "incomplete": [],
+            "skipped": True, "dry_run": dry_run,
+        }
 
-    results: list[dict[str, Any]] = []
-    for ticker in watchlist["active"]:
-        print(f"== {ticker} ==")
-        try:
-            results.append(
-                run_symbol_round(
-                    config, ticker, target, now, dry_run=dry_run, from_scratch=from_scratch,
-                    portfolio_day_completed=portfolio_day_completed,
-                )
+    if sealed_date is None:
+        existing_states = [
+            path for path in output_dir.glob("*/state.json")
+        ] if output_dir.is_dir() else []
+        if existing_states:
+            raise ValueError(
+                "发现标的 state.json，但 summary_daily.csv 没有封存日期；"
+                "为避免重复记账，请先核对或恢复组合总账"
             )
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-            # 缺数据/坏数据只停止该标的记账，不阻断其他标的，也不发布虚假完整总账。
-            print(f"[运行失败] {ticker}: {exc}", file=sys.stderr)
-            results.append({"ticker": ticker, "status": "FAILED", "reason": str(exc)})
+        symbol_configs = {
+            ticker: load_symbol_config(configs_dir, ticker, config["account_defaults"])
+            for ticker in watchlist["active"]
+        }
+        configured_starts = [
+            str(item["start_date"]) for item in symbol_configs.values()
+            if item.get("start_date")
+        ]
+        first_date = min(configured_starts) if configured_starts else target
+        if first_date not in trading_dates:
+            raise ValueError(f"首轮起算日 {first_date} 不在 BS-01 交易日历中")
+    else:
+        symbol_configs = {
+            ticker: load_symbol_config(configs_dir, ticker, config["account_defaults"])
+            for ticker in watchlist["active"]
+        }
+        first_date = sealed_date
 
-    deferred_new = [r["ticker"] for r in results if r.get("deferred_new")]
-    summary_result: dict[str, Any] | None = None
-    if not dry_run:
-        summary_result = build_and_save_summary(
-            config, watchlist, target, now=now, deferred_new=deferred_new,
-        )
+    if sealed_date is None:
+        days = [day for day in trading_dates if day >= first_date and day <= target]
+    else:
+        days = [day for day in trading_dates if sealed_date < day <= target]
+    if not days:
+        print(f"没有需要推进的交易日：目标 {target}")
+        return {
+            "target": target, "active": list(watchlist["active"]),
+            "results": [], "summary": None, "incomplete": [],
+            "skipped": True, "dry_run": dry_run,
+        }
 
-    incomplete = [
-        r["ticker"] for r in results
-        if (r.get("status") == "OK" and not r.get("complete"))
-        or r.get("status") not in ("OK", "SKIPPED")
-    ]
-    prefix = "[DRY-RUN] " if dry_run else ""
+    bundles = _preflight_all_days(config, watchlist["active"], days)
     print(
-        f"{prefix}目标交易日 {target} | active {len(watchlist['active'])} 只 | "
-        f"OK {sum(1 for r in results if r['status'] == 'OK')} | 未完成 {incomplete or '无'}"
+        f"[跑前全检通过] {len(watchlist['active'])} 只 active，"
+        f"{len(days)} 个交易日：{days[0]} 至 {days[-1]}"
     )
+    if dry_run:
+        print("[DRY-RUN] 数据全检通过；未修改 configs/output/archive")
+        return {
+            "target": target, "active": list(watchlist["active"]),
+            "results": [], "summary": None, "incomplete": [],
+            "skipped": False, "dry_run": True,
+        }
+
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    inactive, reset = _current_round_changes(
+        output_dir, watchlist["active"], symbol_configs, sealed_date,
+    )
+    _prepare_round_changes(config, inactive, reset)
+    reset_set = set(reset)
+
+    all_results: list[dict[str, Any]] = []
+    summary_result: dict[str, Any] | None = None
+    for day_index, trade_date in enumerate(days):
+        pending: list[tuple[str, SimulationEngine, list[dict[str, str]], list[dict[str, str]], str]] = []
+        for ticker in watchlist["active"]:
+            symbol_dir = output_dir / ticker
+            state_path = symbol_dir / "state.json"
+            state = None
+            if state_path.is_file() and not (day_index == 0 and ticker in reset_set):
+                state = load_state_json(state_path)
+                if state.get("schema_version") != ENGINE_SCHEMA_VERSION:
+                    raise ValueError(
+                        f"{ticker}: state schema {state.get('schema_version')!r} "
+                        f"与当前引擎 {ENGINE_SCHEMA_VERSION} 不一致"
+                    )
+                last = state.get("last_processed_date")
+                if last and last >= trade_date:
+                    raise ValueError(
+                        f"{ticker}: 时间线只进不退，检查点 {last} 不早于待处理日 {trade_date}"
+                    )
+                symbol_config = {
+                    **symbol_configs[ticker],
+                    "start_date": str(state["start_date"]),
+                }
+                previous_nav, previous_trades = _committed_rows(symbol_dir, state)
+                round_start = str(state["start_date"])
+            else:
+                round_start = trade_date
+                symbol_config = {**symbol_configs[ticker], "start_date": round_start}
+                previous_nav, previous_trades = [], []
+
+            engine = SimulationEngine(
+                bundles[ticker], state,
+                start_date=round_start,
+                symbol_config=symbol_config,
+            )
+            engine.run(end_date=trade_date)
+            if engine.last_processed_date != trade_date:
+                raise ValueError(
+                    f"{ticker}: 引擎未推进到 {trade_date}，实际为 {engine.last_processed_date}"
+                )
+            pending.append((
+                ticker, engine, previous_nav, previous_trades,
+                str(watchlist["symbols"].get(ticker, {}).get("name") or ""),
+            ))
+
+        # 先完成全部 active 的内存计算，再开始写入当日账本。
+        if day_index == 0:
+            for ticker in watchlist["active"]:
+                state_path = output_dir / ticker / "state.json"
+                if not state_path.is_file() or ticker in reset_set:
+                    _write_symbol_config(
+                        configs_dir, ticker, symbol_configs[ticker], trade_date,
+                    )
+        for ticker, engine, previous_nav, previous_trades, symbol_name in pending:
+            _write_round_outputs(
+                output_dir / ticker, engine, previous_nav, previous_trades,
+                symbol_name=symbol_name,
+            )
+            all_results.append({
+                "ticker": ticker,
+                "date": trade_date,
+                "status": "OK",
+                "last_processed_date": engine.last_processed_date,
+            })
+
+        summary_result = build_and_save_summary(
+            config, watchlist, trade_date, now=now,
+        )
+        print(f"[已封存] {trade_date} | active {len(watchlist['active'])}")
+
     return {
         "target": target,
         "active": list(watchlist["active"]),
-        "results": results,
+        "results": all_results,
         "summary": summary_result,
-        "incomplete": incomplete,
-        "dry_run": dry_run,
+        "incomplete": [],
+        "skipped": False,
+        "dry_run": False,
     }
 
 
+def _truncate_csv(path: Path, columns: tuple[str, ...], from_date: str, key) -> None:
+    rows = read_csv_rows(path, columns)
+    kept = [row for row in rows if row["date"] < from_date]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        render_csv(columns, kept, key=key),
+        encoding="utf-8",
+        newline="",
+    )
+
+
+def _check_rebuild_boundaries(
+    config: Mapping[str, Any],
+    watchlist: Mapping[str, Any],
+    from_date: str,
+    latest_date: str,
+) -> None:
+    output_dir = Path(config["output_dir"])
+    archive_rounds = Path(config["archive_dir"]) / "rounds"
+    active = set(watchlist["active"])
+
+    for ticker in watchlist["active"]:
+        state_path = output_dir / ticker / "state.json"
+        if not state_path.is_file():
+            raise ValueError(f"跨归档边界，不支持自动重算，请人工处理：{ticker} 缺少当前 state.json")
+        state = load_state_json(state_path)
+        start = str(state.get("start_date") or "")
+        last = str(state.get("last_processed_date") or "")
+        if not start or from_date < start:
+            raise ValueError(f"跨归档边界，不支持自动重算，请人工处理：{ticker} 本轮起点 {start}")
+        if last != latest_date:
+            raise ValueError(
+                f"跨归档边界，不支持自动重算，请人工处理：{ticker} 检查点 {last} != 总账末日 {latest_date}"
+            )
+        symbol_config = load_symbol_config(
+            config["configs_dir"], ticker, config["account_defaults"],
+        )
+        if abs(float(symbol_config["initial_capital"]) - float(state["initial_capital"])) > 1e-9:
+            raise ValueError(f"跨归档边界，不支持自动重算，请人工处理：{ticker} 本金已变更")
+        configured_start = symbol_config.get("start_date")
+        if configured_start and str(configured_start) != start:
+            raise ValueError(f"跨归档边界，不支持自动重算，请人工处理：{ticker} 配置起点与 state 不一致")
+
+    if archive_rounds.is_dir():
+        for state_path in archive_rounds.rglob("state.json"):
+            state = load_state_json(state_path)
+            start = str(state.get("start_date") or "")
+            end = str(state.get("last_processed_date") or "")
+            if start and end and start <= latest_date and end >= from_date:
+                raise ValueError(
+                    f"跨归档边界，不支持自动重算，请人工处理：发现归档轮 {state_path.parent.name}"
+                )
+
+    if output_dir.is_dir():
+        for symbol_dir in output_dir.iterdir():
+            if not symbol_dir.is_dir() or symbol_dir.name in active:
+                continue
+            state_path = symbol_dir / "state.json"
+            if not state_path.is_file():
+                continue
+            state = load_state_json(state_path)
+            start = str(state.get("start_date") or "")
+            end = str(state.get("last_processed_date") or "")
+            if start and end and start <= latest_date and end >= from_date:
+                raise ValueError(
+                    f"跨归档边界，不支持自动重算，请人工处理：发现未归档退场轮 {symbol_dir.name}"
+                )
+
+
+def _truncate_output_for_rebuild(
+    output_dir: Path,
+    active: Sequence[str],
+    from_date: str,
+    trading_dates: Sequence[str],
+) -> None:
+    _truncate_csv(
+        output_dir / "summary_daily.csv", SUMMARY_DAILY_COLUMNS, from_date,
+        key=lambda row: (row["date"], row["account"]),
+    )
+    for ticker in active:
+        symbol_dir = output_dir / ticker
+        state_path = symbol_dir / "state.json"
+        if not state_path.is_file():
+            raise ValueError(f"{ticker}: 重算缺少 state.json")
+        state = load_state_json(state_path)
+        start_date = str(state["start_date"])
+        reset_round = from_date == start_date
+
+        _truncate_csv(
+            symbol_dir / "nav_daily.csv", NAV_CSV_COLUMNS, from_date,
+            key=lambda row: (row["date"], row["account"]),
+        )
+        _truncate_csv(
+            symbol_dir / "trades.csv", TRADES_CSV_COLUMNS, from_date,
+            key=lambda row: (row["date"], row["account"], int(row["trade_id"])),
+        )
+
+        if from_date == start_date:
+            state_path.unlink()
+        else:
+            previous_trade_dates = [day for day in trading_dates if day < from_date]
+            if not previous_trade_dates:
+                raise ValueError(f"{ticker}: {from_date} 没有前一交易日，不能恢复状态快照")
+            previous_trade_date = previous_trade_dates[-1]
+            previous_snapshot = symbol_dir / "states" / f"{previous_trade_date}.json"
+            if not previous_snapshot.is_file():
+                raise ValueError(
+                    f"{ticker}: 缺少前一交易日 {previous_trade_date} 状态快照，不能安全重算"
+                )
+            snapshot_state = load_state_json(previous_snapshot)
+            if snapshot_state.get("last_processed_date") != previous_trade_date:
+                raise ValueError(f"{ticker}: 状态快照日期与内容不一致: {previous_snapshot}")
+            shutil.copy2(previous_snapshot, state_path)
+
+        snapshots_dir = symbol_dir / "states"
+        if snapshots_dir.is_dir():
+            for path in snapshots_dir.glob("????-??-??.json"):
+                if path.stem >= from_date:
+                    path.unlink()
+        history_dir = symbol_dir / "history"
+        if history_dir.is_dir():
+            for path in history_dir.glob("nav_????????.md"):
+                date_text = path.stem.removeprefix("nav_")
+                if date_text.isdigit() and f"{date_text[:4]}-{date_text[4:6]}-{date_text[6:]}" >= from_date:
+                    path.unlink()
+        (symbol_dir / "nav_latest.md").unlink(missing_ok=True)
+        if reset_round:
+            shutil.rmtree(symbol_dir)
+
+    (output_dir / "summary_latest.md").unlink(missing_ok=True)
+
+
+def _rebuild_comparison(
+    before_output: Path,
+    after_output: Path,
+    active: Sequence[str],
+    from_date: str,
+) -> str:
+    before_summary = read_csv_rows(before_output / "summary_daily.csv", SUMMARY_DAILY_COLUMNS)
+    after_summary = read_csv_rows(after_output / "summary_daily.csv", SUMMARY_DAILY_COLUMNS)
+    before_map = {
+        (row["date"], row["account"]): row
+        for row in before_summary if row["date"] >= from_date
+    }
+    after_map = {
+        (row["date"], row["account"]): row
+        for row in after_summary if row["date"] >= from_date
+    }
+    lines = [
+        "重算差异预览",
+        "",
+        "## 组合净值与盈亏差额",
+        "",
+        "| 日期 | 账户 | 原净值 | 新净值 | 净值差 | 原累计盈亏 | 新累计盈亏 | 盈亏差 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    summary_diff_start = len(lines)
+    for key in sorted(before_map.keys() | after_map.keys()):
+        old = before_map.get(key)
+        new = after_map.get(key)
+        if old is None or new is None:
+            lines.append(f"| {key[0]} | {key[1]} | {'缺行' if old is None else old['nav']} | {'缺行' if new is None else new['nav']} | — | — | — | — |")
+            continue
+        old_nav, new_nav = float(old["nav"]), float(new["nav"])
+        old_pnl, new_pnl = float(old["cum_pnl_amount"]), float(new["cum_pnl_amount"])
+        if abs(old_nav - new_nav) > 1e-12 or abs(old_pnl - new_pnl) > 1e-8:
+            lines.append(
+                f"| {key[0]} | {key[1]} | {old_nav:.6f} | {new_nav:.6f} | "
+                f"{new_nav-old_nav:+.6f} | {old_pnl:+,.2f} | {new_pnl:+,.2f} | {new_pnl-old_pnl:+,.2f} |"
+            )
+
+    if len(lines) == summary_diff_start:
+        lines.append("| 无净值或累计盈亏变化 | — | — | — | — | — | — | — |")
+
+    lines.extend([
+        "",
+        "## 各标的成交变化",
+        "",
+        "| 标的 | 原成交笔数 | 新成交笔数 | 新增 | 删除 | 原手续费 | 新手续费 | 手续费差 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    import math
+    from collections import Counter
+    for ticker in active:
+        old_rows = [
+            row for row in read_csv_rows(before_output / ticker / "trades.csv", TRADES_CSV_COLUMNS)
+            if row["date"] >= from_date
+        ]
+        new_rows = [
+            row for row in read_csv_rows(after_output / ticker / "trades.csv", TRADES_CSV_COLUMNS)
+            if row["date"] >= from_date
+        ]
+        def fingerprint(row):
+            return tuple(row.get(key, "") for key in (
+                "date", "account", "trade_id", "symbol", "action", "side",
+                "shares", "price", "commission", "stamp_duty",
+            ))
+        old_counter = Counter(fingerprint(row) for row in old_rows)
+        new_counter = Counter(fingerprint(row) for row in new_rows)
+        added = sum((new_counter - old_counter).values())
+        removed = sum((old_counter - new_counter).values())
+        old_fees = math.fsum(float(row["commission"]) + float(row["stamp_duty"]) for row in old_rows)
+        new_fees = math.fsum(float(row["commission"]) + float(row["stamp_duty"]) for row in new_rows)
+        lines.append(
+            f"| {ticker} | {len(old_rows)} | {len(new_rows)} | {added} | {removed} | "
+            f"{old_fees:,.2f} | {new_fees:,.2f} | {new_fees-old_fees:+,.2f} |"
+        )
+    return "\n".join(lines)
+
+
+def force_rebuild(
+    *,
+    config_path: str | Path,
+    from_date: str,
+    reason: str,
+    confirm: bool,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Preview a bounded rebuild in a temp copy; replace output only after confirmation."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("--force-rebuild 必须提供非空 --reason")
+    now = now or _beijing_now()
+    config = load_sim_config(config_path)
+    watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
+    trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
+    if from_date not in trading_dates:
+        raise ValueError(f"--from {from_date} 不是 BS-01 确认的交易日")
+
+    output_dir = Path(config["output_dir"])
+    archive_dir = Path(config["archive_dir"])
+    latest_date = _read_sealed_date(output_dir)
+    if latest_date is None or from_date > latest_date:
+        raise ValueError(f"--from {from_date} 必须不晚于已封存末日 {latest_date}")
+    _check_rebuild_boundaries(config, watchlist, from_date, latest_date)
+
+    temp_root = Path(tempfile.mkdtemp(prefix="sector_paper_sim_rebuild_"))
+    try:
+        preview_output = temp_root / "output"
+        shutil.copytree(output_dir, preview_output)
+        preview_configs = temp_root / "configs"
+        source_configs = Path(config["configs_dir"])
+        if source_configs.is_dir():
+            shutil.copytree(source_configs, preview_configs)
+        else:
+            preview_configs.mkdir(parents=True)
+
+        preview_archive = temp_root / "archive"
+        preview_archive.mkdir()
+        preview_config_path = temp_root / "sim_config.json"
+        preview_config = dict(config)
+        preview_config["output_dir"] = str(preview_output)
+        preview_config["configs_dir"] = str(preview_configs)
+        preview_config["archive_dir"] = str(preview_archive)
+        preview_config_path.write_text(
+            json.dumps(preview_config, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        _truncate_output_for_rebuild(preview_output, watchlist["active"], from_date, trading_dates)
+        run_daily_sim(
+            config_path=preview_config_path,
+            as_of=latest_date,
+            now=now,
+        )
+        comparison = _rebuild_comparison(
+            output_dir, preview_output, watchlist["active"], from_date,
+        )
+        print(comparison)
+
+        backup_dir: Path | None = None
+        if confirm:
+            backup_root = archive_dir / "manual_backups"
+            backup_root.mkdir(parents=True, exist_ok=True)
+            stamp = now.strftime("%Y%m%d_%H%M%S")
+            backup_dir = backup_root / stamp
+            suffix = 2
+            while backup_dir.exists():
+                backup_dir = backup_root / f"{stamp}_{suffix}"
+                suffix += 1
+            shutil.copytree(output_dir, backup_dir)
+
+            staging = output_dir.with_name(output_dir.name + ".rebuild_staging")
+            if staging.exists():
+                shutil.rmtree(staging)
+            shutil.copytree(preview_output, staging)
+            old_dir = output_dir.with_name(output_dir.name + ".rebuild_old")
+            old_suffix = 2
+            while old_dir.exists():
+                old_dir = output_dir.with_name(f"{output_dir.name}.rebuild_old_{old_suffix}")
+                old_suffix += 1
+            try:
+                output_dir.rename(old_dir)
+                staging.rename(output_dir)
+                log_path = archive_dir / "override_log.txt"
+                safe_reason = " ".join(reason.split())
+                shutil.rmtree(old_dir)
+                with log_path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(
+                        f"{now.isoformat(timespec='seconds')} | from={from_date} | "
+                        f"reason={safe_reason} | backup={backup_dir}\n"
+                    )
+            except Exception:
+                if output_dir.exists():
+                    shutil.rmtree(output_dir, ignore_errors=True)
+                if backup_dir.exists():
+                    shutil.copytree(backup_dir, output_dir, dirs_exist_ok=True)
+                elif old_dir.exists():
+                    shutil.copytree(old_dir, output_dir, dirs_exist_ok=True)
+                if old_dir.exists():
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                raise
+            print(f"[FORCE-REBUILD 已确认落盘] 备份目录：{backup_dir}")
+        else:
+            print("[FORCE-REBUILD 预览] 未修改正式 output；确认后才会备份并落盘")
+
+        return {
+            "from": from_date,
+            "latest": latest_date,
+            "confirmed": confirm,
+            "backup_dir": str(backup_dir) if backup_dir else None,
+            "comparison": comparison,
+        }
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="sector_paper_sim V4 单标模拟与组合总账统一入口")
+    parser = argparse.ArgumentParser(description="sector_paper_sim V4 日频模拟与组合总账")
     parser.add_argument("--config", type=Path, default=DEFAULT_SIM_CONFIG_PATH, help="模拟配置路径")
-    parser.add_argument("--as-of", help="截止日 YYYY-MM-DD（默认按北京时间与交易日历取最新交易日）")
-    parser.add_argument("--from-scratch", action="store_true", help="忽略检查点，从本轮起算日重放并覆盖")
-    parser.add_argument("--dry-run", action="store_true", help="只计算并输出终端摘要，不写任何文件")
+    parser.add_argument("--as-of", help="截止交易日 YYYY-MM-DD")
+    parser.add_argument("--dry-run", action="store_true", help="只做全量数据预检，不写入文件")
+    parser.add_argument("--force-rebuild", action="store_true", help="受控历史重算")
+    parser.add_argument("--from", dest="from_date", help="重算起始交易日 YYYY-MM-DD")
+    parser.add_argument("--reason", help="历史重算原因（必填）")
+    parser.add_argument("--confirm", action="store_true", help="确认将预览结果备份后写入正式 output")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     try:
+        if args.force_rebuild:
+            if args.as_of or args.dry_run:
+                parser.error("--force-rebuild 不能与 --as-of 或 --dry-run 同时使用")
+            if not args.from_date:
+                parser.error("--force-rebuild 必须提供 --from")
+            if not args.reason or not args.reason.strip():
+                parser.error("--force-rebuild 必须提供非空 --reason")
+            force_rebuild(
+                config_path=args.config,
+                from_date=args.from_date,
+                reason=args.reason,
+                confirm=args.confirm,
+            )
+            return 0
+        if args.from_date or args.reason or args.confirm:
+            parser.error("--from/--reason/--confirm 只能与 --force-rebuild 一起使用")
         outcome = run_daily_sim(
-            config_path=args.config, as_of=args.as_of,
-            dry_run=args.dry_run, from_scratch=args.from_scratch,
+            config_path=args.config,
+            as_of=args.as_of,
+            dry_run=args.dry_run,
         )
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"[运行失败] {exc}", file=sys.stderr)
         return 2
-    # 任何 active 标的未完成目标日（失败/门禁/缺数据/滞后）都返回非零，
-    # 已完成（OK 且 complete 或 SKIPPED）才返回 0。
-    if outcome["incomplete"]:
-        return 2
-    return 0
+    return 0 if not outcome["incomplete"] else 2
 
 
 if __name__ == "__main__":
