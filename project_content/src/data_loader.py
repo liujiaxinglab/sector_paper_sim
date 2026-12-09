@@ -129,11 +129,17 @@ def _validate_sim_config(
     upstream = config["upstream_paths"]
     if not isinstance(upstream, Mapping):
         raise ValueError(f"'upstream_paths' must be a JSON object in {source_label}")
+
+    market_data_source = config.get("market_data_source", "tdx")
+    if market_data_source not in ("tdx", "duckdb"):
+        raise ValueError(
+            f"'market_data_source' must be 'tdx' or 'duckdb' in {source_label}, "
+            f"got {market_data_source!r}"
+        )
+
     resolved_base = base_root or REPO_ROOT
     resolved_upstream = dict(upstream)
     for key in (
-        "tdx_daily_dir",
-        "trade_calendar_dir",
         "corporate_actions_ledger_file",
         "regime_history_file",
         "watchlist_file",
@@ -144,6 +150,33 @@ def _validate_sim_config(
                 f"'upstream_paths.{key}' must be a non-empty string in {source_label}"
             )
         resolved_upstream[key] = str(resolve_config_path(resolved_base, val.strip()))
+
+    # tdx_daily_dir / trade_calendar_dir 仅在 tdx 模式必填；duckdb 模式下仅作冷备，
+    # 提供则解析，省略不报错（指向不存在目录由实际读取路径决定，此处不做存在性校验）。
+    for key in ("tdx_daily_dir", "trade_calendar_dir"):
+        val = upstream.get(key)
+        if val is None:
+            if market_data_source == "tdx":
+                raise ValueError(
+                    f"'upstream_paths.{key}' must be a non-empty string in {source_label}"
+                )
+            continue
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(
+                f"'upstream_paths.{key}' must be a non-empty string in {source_label}"
+            )
+        resolved_upstream[key] = str(resolve_config_path(resolved_base, val.strip()))
+
+    if market_data_source == "duckdb":
+        raw_db_path = upstream.get("quantdatadb_path")
+        if not isinstance(raw_db_path, str) or not raw_db_path.strip():
+            raise ValueError(
+                "'upstream_paths.quantdatadb_path' must be a non-empty string when "
+                f"market_data_source is 'duckdb' in {source_label}"
+            )
+        resolved_upstream["quantdatadb_path"] = str(
+            resolve_config_path(resolved_base, raw_db_path.strip())
+        )
 
     benchmark = config.get("benchmark")
     if not isinstance(benchmark, str) or not benchmark.strip():
@@ -191,6 +224,7 @@ def _validate_sim_config(
 
     normalized = dict(config)
     normalized["benchmark"] = benchmark.strip()
+    normalized["market_data_source"] = market_data_source
     normalized["upstream_paths"] = resolved_upstream
     normalized.update(resolved_dirs)
     return normalized
@@ -282,6 +316,113 @@ def find_latest_tdx_csv(tdx_daily_dir: str | Path, symbol: str) -> Path:
     return matched_files[-1]
 
 
+def _normalize_daily_ohlcv(
+    df: pd.DataFrame,
+    symbol: str,
+    source_label: str,
+) -> pd.DataFrame:
+    """Shared numeric validation + sort/dedupe for daily OHLCV frames (TDX & DuckDB).
+
+    Input must already carry exactly the unified columns
+    date/open/high/low/close/amount/volume; dates are re-parsed, all numerics are
+    coerced, prices must be finite and > 0, amount/volume finite and >= 0.
+    """
+    raw_dates = df["date"].fillna("").astype(str).str.strip()
+    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
+    if parsed_dates.isna().any():
+        bad_count = int(parsed_dates.isna().sum())
+        raise ValueError(
+            f"{symbol} {source_label} contains {bad_count} invalid date value(s)"
+        )
+    df = df.copy()
+    df["date"] = parsed_dates.dt.strftime("%Y-%m-%d").astype(str)
+
+    for col in TDX_NUMERIC_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+
+    for col in TDX_PRICE_COLUMNS:
+        values = df[col].to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            bad_count = int((~np.isfinite(values)).sum())
+            raise ValueError(
+                f"{symbol} {source_label} contains {bad_count} NaN/non-finite value(s) in '{col}'"
+            )
+        if (values <= 0.0).any():
+            bad_count = int((values <= 0.0).sum())
+            raise ValueError(
+                f"{symbol} {source_label} contains {bad_count} non-positive (<= 0) value(s) in '{col}'"
+            )
+
+    for col in ("amount", "volume"):
+        values = df[col].to_numpy(dtype=float)
+        if not np.isfinite(values).all():
+            bad_count = int((~np.isfinite(values)).sum())
+            raise ValueError(
+                f"{symbol} {source_label} contains {bad_count} NaN/non-finite value(s) in '{col}'"
+            )
+        if (values < 0.0).any():
+            bad_count = int((values < 0.0).sum())
+            raise ValueError(
+                f"{symbol} {source_label} contains {bad_count} negative value(s) in '{col}'"
+            )
+
+    return (
+        df.sort_values("date", kind="mergesort")
+        .drop_duplicates(subset=["date"], keep="last")
+        .reset_index(drop=True)
+    )
+
+
+def load_duckdb_daily(db_path: str | Path, symbol: str) -> pd.DataFrame:
+    """Load one symbol's daily bars from QuantDataDB core.etf_daily (read-only).
+
+    映射：date=trade_date、amount=amount_yuan、volume=vol_lot * 100.0（手 -> 股）。
+    库文件缺失抛 FileNotFoundError，缺表/标的缺失/空结果/非法数值一律抛 ValueError，
+    绝不回退读取 TDX。
+    """
+    from qri.db.reader import query
+    import duckdb
+
+    path = Path(db_path)
+    source_label = f"duckdb:{path}#core.etf_daily"
+    sql = (
+        "SELECT trade_date, open, high, low, close, vol_lot, amount_yuan "
+        "FROM core.etf_daily WHERE ts_code = ?"
+    )
+    try:
+        raw_df = query(sql, params=[symbol], db_path=str(path))
+    except duckdb.Error as exc:
+        raise ValueError(f"Failed to read {source_label} for {symbol}: {exc}") from exc
+
+    required_db_columns = {
+        "trade_date", "open", "high", "low", "close", "vol_lot", "amount_yuan",
+    }
+    missing_cols = sorted(required_db_columns - set(raw_df.columns))
+    if missing_cols:
+        raise ValueError(
+            f"{symbol} {source_label} missing required columns {missing_cols}"
+        )
+    if raw_df.empty:
+        raise ValueError(f"{symbol} {source_label} has no data rows (symbol missing?)")
+
+    df = pd.DataFrame(
+        {
+            "date": raw_df["trade_date"],
+            "open": raw_df["open"],
+            "high": raw_df["high"],
+            "low": raw_df["low"],
+            "close": raw_df["close"],
+            "amount": raw_df["amount_yuan"],
+            "volume": pd.to_numeric(raw_df["vol_lot"], errors="coerce").astype(float)
+            * 100.0,
+        }
+    )
+    df = _normalize_daily_ohlcv(df, symbol, source_label)
+    df.attrs["symbol"] = symbol
+    df.attrs["source_table"] = source_label
+    return df
+
+
 def load_tdx_daily(tdx_daily_dir: str | Path, symbol: str) -> pd.DataFrame:
     """Load, clean, sort, deduplicate, and validate the latest TDX daily CSV for a symbol."""
     csv_path = find_latest_tdx_csv(tdx_daily_dir, symbol)
@@ -296,50 +437,7 @@ def load_tdx_daily(tdx_daily_dir: str | Path, symbol: str) -> pd.DataFrame:
         raise ValueError(f"{symbol} TDX CSV has no data rows: {csv_path}")
 
     df = raw_df.loc[:, list(TDX_REQUIRED_COLUMNS)].copy()
-
-    raw_dates = df["date"].fillna("").astype(str).str.strip()
-    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
-    if parsed_dates.isna().any():
-        bad_count = int(parsed_dates.isna().sum())
-        raise ValueError(
-            f"{symbol} TDX CSV contains {bad_count} invalid date value(s): {csv_path}"
-        )
-    df["date"] = parsed_dates.dt.strftime("%Y-%m-%d").astype(str)
-
-    for col in TDX_NUMERIC_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
-
-    for col in TDX_PRICE_COLUMNS:
-        values = df[col].to_numpy(dtype=float)
-        if not np.isfinite(values).all():
-            bad_count = int((~np.isfinite(values)).sum())
-            raise ValueError(
-                f"{symbol} TDX CSV contains {bad_count} NaN/non-finite value(s) in '{col}': {csv_path}"
-            )
-        if (values <= 0.0).any():
-            bad_count = int((values <= 0.0).sum())
-            raise ValueError(
-                f"{symbol} TDX CSV contains {bad_count} non-positive (<= 0) value(s) in '{col}': {csv_path}"
-            )
-
-    for col in ("amount", "volume"):
-        values = df[col].to_numpy(dtype=float)
-        if not np.isfinite(values).all():
-            bad_count = int((~np.isfinite(values)).sum())
-            raise ValueError(
-                f"{symbol} TDX CSV contains {bad_count} NaN/non-finite value(s) in '{col}': {csv_path}"
-            )
-        if (values < 0.0).any():
-            bad_count = int((values < 0.0).sum())
-            raise ValueError(
-                f"{symbol} TDX CSV contains {bad_count} negative value(s) in '{col}': {csv_path}"
-            )
-
-    df = (
-        df.sort_values("date", kind="mergesort")
-        .drop_duplicates(subset=["date"], keep="last")
-        .reset_index(drop=True)
-    )
+    df = _normalize_daily_ohlcv(df, symbol, f"TDX CSV {csv_path}")
     df.attrs["symbol"] = symbol
     df.attrs["source_csv"] = str(csv_path)
     return df
@@ -862,6 +960,123 @@ def load_trade_calendar(
     return trading_dates
 
 
+def _read_duckdb_trade_calendar(
+    db_path: str | Path,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> tuple[list[str], str, list[str]]:
+    """Read the SSE calendar from QuantDataDB core.trade_cal (read-only).
+
+    返回 (trading_dates, source_label, all_calendar_dates)。校验：非空、无重复日期、
+    日历日期连续无断档、is_open 仅 0/1 且存在交易日；请求区间必须被日历覆盖且区间
+    内存在交易日。库文件缺失抛 FileNotFoundError，缺表/空表/非法数据抛 ValueError。
+    """
+    from qri.db.reader import query
+    import duckdb
+
+    path = Path(db_path)
+    source_label = f"duckdb:{path}#core.trade_cal"
+    sql = (
+        "SELECT cal_date, is_open FROM core.trade_cal "
+        "WHERE exchange = 'SSE' ORDER BY cal_date"
+    )
+    try:
+        frame = query(sql, db_path=str(path))
+    except duckdb.Error as exc:
+        raise ValueError(f"Failed to read {source_label}: {exc}") from exc
+
+    if frame.empty:
+        raise ValueError(f"{source_label} has no exchange='SSE' rows")
+
+    required = {"cal_date", "is_open"}
+    missing_cols = sorted(required - set(frame.columns))
+    if missing_cols:
+        raise ValueError(f"{source_label} missing required columns {missing_cols}")
+
+    raw_dates = frame["cal_date"].fillna("").astype(str).str.strip()
+    parsed_dates = pd.to_datetime(raw_dates, format="%Y-%m-%d", errors="coerce")
+    if parsed_dates.isna().any():
+        raise ValueError(f"{source_label} contains invalid cal_date values")
+    dates = parsed_dates.dt.strftime("%Y-%m-%d").tolist()
+    if len(dates) != len(set(dates)):
+        raise ValueError(f"{source_label} contains duplicate cal_date values")
+    if dates != sorted(dates):
+        raise ValueError(f"{source_label} cal_date values are not sorted")
+    expected_days = pd.date_range(dates[0], dates[-1], freq="D").strftime(
+        "%Y-%m-%d"
+    ).tolist()
+    if dates != expected_days:
+        raise ValueError(f"{source_label} calendar has gaps (missing cal_date rows)")
+
+    is_open = frame["is_open"]
+    if not is_open.dropna().isin([0, 1]).all() or is_open.isna().any():
+        raise ValueError(f"{source_label} is_open must contain only 0/1")
+    flags = is_open.astype(int).tolist()
+    trading_dates = [dt for dt, flag in zip(dates, flags) if flag == 1]
+    if not trading_dates:
+        raise ValueError(f"{source_label} has no is_open == 1 trading days")
+
+    resolved_start = (
+        _normalize_iso_date(start_date, "calendar.start_date")
+        if start_date is not None
+        else None
+    )
+    resolved_end = (
+        _normalize_iso_date(end_date, "calendar.end_date")
+        if end_date is not None
+        else None
+    )
+    if resolved_start is not None and dates[0] > resolved_start:
+        raise ValueError(
+            f"{source_label} begins at {dates[0]}, after required {resolved_start}"
+        )
+    if resolved_end is not None and dates[-1] < resolved_end:
+        raise ValueError(
+            f"{source_label} ends at {dates[-1]}, before required {resolved_end}"
+        )
+    if resolved_start is not None and resolved_end is not None:
+        if not any(resolved_start <= dt <= resolved_end for dt in trading_dates):
+            raise ValueError(
+                f"{source_label}: no trading days in required interval "
+                f"{resolved_start}..{resolved_end}"
+            )
+    return trading_dates, source_label, dates
+
+
+def load_trade_calendar_from_config(
+    config: Mapping[str, Any],
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[str]:
+    """Dispatch the calendar read on config["market_data_source"]: DuckDB or BS-01.
+
+    已校验配置（load_sim_config / _validate_sim_config 产物）下按模式读取；
+    缺省无 market_data_source 时按 "tdx" 处理，绝不静默回退到另一数据源。
+    """
+    source = config.get("market_data_source", "tdx")
+    if source == "duckdb":
+        db_path = config["upstream_paths"]["quantdatadb_path"]
+        trading_dates, _, _ = _read_duckdb_trade_calendar(
+            db_path, start_date=start_date, end_date=end_date
+        )
+    elif source == "tdx":
+        trading_dates = load_trade_calendar(
+            config["upstream_paths"]["trade_calendar_dir"],
+            start_date=start_date,
+            end_date=end_date,
+        )
+    else:
+        raise ValueError(f"Unsupported market_data_source: {source!r}")
+
+    if start_date is not None:
+        resolved_start = _normalize_iso_date(start_date, "calendar.start_date")
+        trading_dates = [dt for dt in trading_dates if dt >= resolved_start]
+    if end_date is not None:
+        resolved_end = _normalize_iso_date(end_date, "calendar.end_date")
+        trading_dates = [dt for dt in trading_dates if dt <= resolved_end]
+    return trading_dates
+
+
 def build_forward_adjusted_daily(
     raw_df: pd.DataFrame,
     split_events: Sequence[Mapping[str, Any]] | None = None,
@@ -968,9 +1183,19 @@ def load_market_bundle(
     symbols = [benchmark, symbol]
 
     upstream = resolved_config["upstream_paths"]
-    tdx_daily_dir = Path(upstream["tdx_daily_dir"])
+    market_data_source = resolved_config.get("market_data_source", "tdx")
+    if market_data_source == "duckdb":
+        db_path = Path(upstream["quantdatadb_path"])
+        daily_source_files = {
+            sym: f"duckdb:{db_path}#core.etf_daily" for sym in symbols
+        }
+    elif market_data_source == "tdx":
+        db_path = None
+        daily_source_files = {}
+        tdx_daily_dir = Path(upstream["tdx_daily_dir"])
+    else:
+        raise ValueError(f"Unsupported market_data_source: {market_data_source!r}")
     ledger_file = Path(upstream["corporate_actions_ledger_file"])
-    calendar_dir = Path(upstream["trade_calendar_dir"])
     regime_history_file = Path(upstream["regime_history_file"])
 
     ledger = load_corporate_actions_ledger(ledger_file)
@@ -992,21 +1217,30 @@ def load_market_bundle(
         dividends[sym] = dict(sorted(cash_by_date.items()))
         splits[sym] = [dict(event) for event in ledger.splits_by_symbol[sym]]
 
-    bars: dict[str, pd.DataFrame] = {
-        sym: load_tdx_daily(tdx_daily_dir, sym) for sym in symbols
-    }
+    if market_data_source == "duckdb":
+        bars = {sym: load_duckdb_daily(db_path, sym) for sym in symbols}
+    else:
+        bars = {sym: load_tdx_daily(tdx_daily_dir, sym) for sym in symbols}
     end_dates = {sym: str(df["date"].iloc[-1]) for sym, df in bars.items()}
     latest_end_date = max(end_dates.values())
     data_end_date = min(end_dates.values())
 
     regime_history = load_regime_history(regime_history_file)
 
-    all_calendar_dates, calendar_file, all_calendar_rows = _read_trade_calendar(calendar_dir)
-    trading_calendar = [
-        dt for dt in all_calendar_dates if dt <= latest_end_date
-    ]
-    if not trading_calendar:
-        raise ValueError("No BS-01 trading dates are covered by the loaded market data")
+    if market_data_source == "duckdb":
+        all_calendar_dates, calendar_file, all_calendar_rows = (
+            _read_duckdb_trade_calendar(db_path)
+        )
+        trading_calendar = [dt for dt in all_calendar_dates if dt <= latest_end_date]
+        if not trading_calendar:
+            raise ValueError("No duckdb trading dates are covered by the loaded market data")
+    else:
+        all_calendar_dates, calendar_file, all_calendar_rows = _read_trade_calendar(
+            Path(upstream["trade_calendar_dir"])
+        )
+        trading_calendar = [dt for dt in all_calendar_dates if dt <= latest_end_date]
+        if not trading_calendar:
+            raise ValueError("No BS-01 trading dates are covered by the loaded market data")
 
     adjusted_bars: dict[str, pd.DataFrame] = {
         sym: build_forward_adjusted_daily(
@@ -1036,7 +1270,10 @@ def load_market_bundle(
         ],
         "regime_history_file": str(regime_history_file),
         "source_files": {
-            sym: str(bars[sym].attrs.get("source_csv", "")) for sym in symbols
+            sym: daily_source_files.get(
+                sym, str(bars[sym].attrs.get("source_csv", ""))
+            )
+            for sym in symbols
         },
     }
 

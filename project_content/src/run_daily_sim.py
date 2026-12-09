@@ -25,7 +25,7 @@ from src.data_loader import (
     load_market_bundle,
     load_sim_config,
     load_symbol_config,
-    load_trade_calendar,
+    load_trade_calendar_from_config,
     load_watchlist,
 )
 from src.engine import ACCOUNT_IDS, ENGINE_SCHEMA_VERSION, SimulationEngine
@@ -318,7 +318,7 @@ def run_daily_sim(
     now = now or _beijing_now()
     config = load_sim_config(config_path)
     watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
-    trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
+    trading_dates = load_trade_calendar_from_config(config)
     target = resolve_target_date(as_of, trading_dates, now)
 
     output_dir = Path(config["output_dir"])
@@ -701,7 +701,7 @@ def force_rebuild(
     now = now or _beijing_now()
     config = load_sim_config(config_path)
     watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
-    trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
+    trading_dates = load_trade_calendar_from_config(config)
     if from_date not in trading_dates:
         raise ValueError(f"--from {from_date} 不是 BS-01 确认的交易日")
 

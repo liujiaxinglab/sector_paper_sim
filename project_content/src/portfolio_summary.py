@@ -23,7 +23,7 @@ from src.data_loader import (
     load_market_bundle,
     load_regime_history,
     load_symbol_config,
-    load_trade_calendar,
+    load_trade_calendar_from_config,
     regime_streak_days,
 )
 from src.engine import ACCOUNT_IDS
@@ -622,7 +622,7 @@ def render_summary_latest(
         )
 
     history = load_regime_history(config["upstream_paths"]["regime_history_file"])
-    trading_dates = load_trade_calendar(config["upstream_paths"]["trade_calendar_dir"])
+    trading_dates = load_trade_calendar_from_config(config)
     lines.extend(build_performance_table(
         ledgers, target, history=history, trading_dates=trading_dates,
     ))

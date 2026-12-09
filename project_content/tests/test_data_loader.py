@@ -13,12 +13,14 @@ from src.data_loader import (
     assess_corporate_actions_gate,
     build_forward_adjusted_daily,
     load_corporate_actions_ledger,
+    load_duckdb_daily,
     load_market_bundle,
     load_regime_history,
     load_sim_config,
     load_symbol_config,
     load_tdx_daily,
     load_trade_calendar,
+    load_trade_calendar_from_config,
     load_watchlist,
     regime_streak_days,
     resolve_coverage_as_of,
@@ -472,3 +474,256 @@ def test_real_market_bundle_loads_single_symbol_plus_benchmark() -> None:
     assert bundle.regime_history.regime_for("518600.SH", "2026-12-02") == "TRANSITION"
     with pytest.raises(ValueError, match="must differ"):
         load_market_bundle(config_path, "159330.SZ")
+
+
+# ---------------------------------------------------------------- duckdb source (7t05a)
+
+DUCKDB_DATES = ["2026-12-01", "2026-12-02", "2026-12-03"]
+
+
+def _create_duckdb(db_path: Path, *, symbols=("159330.SZ", "512880.SH"), dates=DUCKDB_DATES,
+                   extra_etf_rows=(), create_etf_table=True, create_cal_table=True,
+                   cal_rows=None) -> Path:
+    """Build a minimal QuantDataDB-like .duckdb fixture in tmp_path (never the real DB)."""
+    import duckdb
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("CREATE SCHEMA IF NOT EXISTS core")
+        if create_etf_table:
+            con.execute(
+                "CREATE TABLE core.etf_daily ("
+                "trade_date VARCHAR, ts_code VARCHAR, open DOUBLE, high DOUBLE, "
+                "low DOUBLE, close DOUBLE, vol_lot DOUBLE, amount_yuan DOUBLE)"
+            )
+            for sym in symbols:
+                for i, d in enumerate(dates):
+                    price = 1.0 + 0.1 * i
+                    con.execute(
+                        "INSERT INTO core.etf_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [d, sym, price, price * 1.1, price * 0.9, price,
+                         1234.0 + i, 50000.0 + i],
+                    )
+            for row in extra_etf_rows:
+                con.execute("INSERT INTO core.etf_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?)", list(row))
+        if create_cal_table:
+            con.execute(
+                "CREATE TABLE core.trade_cal ("
+                "exchange VARCHAR, cal_date VARCHAR, is_open BIGINT)"
+            )
+            rows = cal_rows if cal_rows is not None else [
+                ("SSE", d, 1) for d in DUCKDB_DATES
+            ] + [("SZSE", "2026-12-01", 1), ("SZSE", "2026-12-02", 0)]
+            for row in rows:
+                con.execute("INSERT INTO core.trade_cal VALUES (?, ?, ?)", list(row))
+    return db_path
+
+
+def _duckdb_bundle_env(tmp_path: Path, db_path: Path) -> Path:
+    """sim_config.json for duckdb mode; tdx/calendar dirs intentionally nonexistent."""
+    benchmark, symbol = "159330.SZ", "512880.SH"
+    write_json(tmp_path / "regime.json", {"schema_version": "3.0.0", "records_by_symbol": {}})
+    write_json(tmp_path / "ledger.json", _ledger_payload())
+    write_json(
+        tmp_path / "sim_config.json",
+        {
+            "benchmark": benchmark,
+            "market_data_source": "duckdb",
+            "upstream_paths": {
+                "quantdatadb_path": str(db_path),
+                "tdx_daily_dir": str(tmp_path / "no_such_tdx"),
+                "trade_calendar_dir": str(tmp_path / "no_such_cal"),
+                "corporate_actions_ledger_file": str(tmp_path / "ledger.json"),
+                "regime_history_file": str(tmp_path / "regime.json"),
+                "watchlist_file": str(tmp_path / "watchlist.json"),
+            },
+            "account_defaults": {
+                "initial_capital": 100000.0, "lot_size": 100,
+                "commission_rate": 0.00005, "min_commission": 0.1,
+                "stamp_duty_rate": 0.0, "dividend_reinvest": True,
+            },
+            "strategies": {},
+        },
+    )
+    return tmp_path / "sim_config.json"
+
+
+def test_duckdb_daily_maps_volume_amount_and_validates(tmp_path: Path) -> None:
+    db_path = _create_duckdb(tmp_path / "market.duckdb")
+    frame = load_duckdb_daily(db_path, "512880.SH")
+    assert list(frame["date"]) == DUCKDB_DATES
+    assert frame["volume"].tolist() == pytest.approx([1234.0 * 100, 1235.0 * 100, 1236.0 * 100])
+    assert frame["amount"].tolist() == pytest.approx([50000.0, 50001.0, 50002.0])
+    assert list(frame["open"]) == pytest.approx([1.0, 1.1, 1.2])
+
+    # 非法数据必须报错（价格非正 / 量额非有限），绝不静默放行。
+    bad_price = _create_duckdb(
+        tmp_path / "bad_price.duckdb",
+        extra_etf_rows=[("2026-12-03", "159330.SZ", 0.0, 1.0, 1.0, 1.0, 100.0, 100.0)],
+    )
+    with pytest.raises(ValueError, match="non-positive"):
+        load_duckdb_daily(bad_price, "159330.SZ")
+    bad_vol = _create_duckdb(
+        tmp_path / "bad_vol.duckdb",
+        extra_etf_rows=[("2026-12-03", "159330.SZ", 1.0, 1.0, 1.0, 1.0, None, 100.0)],
+    )
+    with pytest.raises(ValueError, match="NaN/non-finite.*volume"):
+        load_duckdb_daily(bad_vol, "159330.SZ")
+
+    # 库文件缺失 -> FileNotFoundError；标的缺失 -> ValueError。
+    with pytest.raises(FileNotFoundError):
+        load_duckdb_daily(tmp_path / "missing.duckdb", "512880.SH")
+    with pytest.raises(ValueError, match="no data rows"):
+        load_duckdb_daily(db_path, "999999.SH")
+
+
+def test_duckdb_trade_calendar_filters_sse_and_rejects_gaps(tmp_path: Path) -> None:
+    db_path = _create_duckdb(tmp_path / "market.duckdb")
+    dates, label, all_rows = None, None, None
+    from src.data_loader import _read_duckdb_trade_calendar
+    dates, label, all_rows = _read_duckdb_trade_calendar(db_path)
+    assert dates == DUCKDB_DATES  # SZSE 行被 exchange='SSE' 过滤
+    assert "core.trade_cal" in label
+    trading = load_trade_calendar_from_config(
+        {"market_data_source": "duckdb",
+         "upstream_paths": {"quantdatadb_path": str(db_path)}}
+    )
+    assert trading == DUCKDB_DATES
+
+    # 断档日历必须报错。
+    gapped = _create_duckdb(
+        tmp_path / "gapped.duckdb",
+        cal_rows=[("SSE", "2026-12-01", 1), ("SSE", "2026-12-03", 1)],
+    )
+    with pytest.raises(ValueError, match="gaps"):
+        load_trade_calendar_from_config(
+            {"market_data_source": "duckdb",
+             "upstream_paths": {"quantdatadb_path": str(gapped)}}
+        )
+    # 非法 is_open 必须报错。
+    bad_flag = _create_duckdb(
+        tmp_path / "bad_flag.duckdb",
+        cal_rows=[("SSE", d, 1) for d in DUCKDB_DATES] + [("SSE", "2026-12-04", 2)],
+    )
+    with pytest.raises(ValueError, match="is_open"):
+        load_trade_calendar_from_config(
+            {"market_data_source": "duckdb",
+             "upstream_paths": {"quantdatadb_path": str(bad_flag)}}
+        )
+
+
+def test_duckdb_mode_works_without_tdx_cold_backup_dirs(tmp_path: Path) -> None:
+    # tdx_daily_dir / trade_calendar_dir 指向不存在目录：duckdb 模式不受影响。
+    db_path = _create_duckdb(tmp_path / "market.duckdb")
+    config_path = _duckdb_bundle_env(tmp_path, db_path)
+    config = load_sim_config(config_path)
+    assert config["market_data_source"] == "duckdb"
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert set(bundle.bars) == {"159330.SZ", "512880.SH"}
+    assert bundle.metadata["calendar_file"] == f"duckdb:{db_path}#core.trade_cal"
+    assert bundle.metadata["source_files"] == {
+        sym: f"duckdb:{db_path}#core.etf_daily" for sym in ("159330.SZ", "512880.SH")
+    }
+    assert bundle.authoritative_trading_dates == DUCKDB_DATES
+
+
+def test_duckdb_mode_never_falls_back_to_tdx(tmp_path: Path) -> None:
+    # 同时存在完好的 TDX/BS-01 目录，但 duckdb 侧出问题必须直接报错，绝不回退。
+    config_path = _bundle_env(tmp_path, _ledger_payload())  # 完好 TDX + BS-01 环境
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+
+    def with_db(db_value: Path) -> dict:
+        cfg = json.loads(json.dumps(payload))
+        cfg["market_data_source"] = "duckdb"
+        cfg["upstream_paths"]["quantdatadb_path"] = str(db_value)
+        return cfg
+
+    # (a) 库文件缺失
+    cfg = load_sim_config(_rewrite_config(tmp_path, with_db(tmp_path / "missing.duckdb")))
+    with pytest.raises(FileNotFoundError):
+        load_market_bundle(cfg, "512880.SH")
+    with pytest.raises(FileNotFoundError):
+        load_trade_calendar_from_config(cfg)
+
+    # (b) 库文件存在但缺表
+    empty_db = _create_duckdb(
+        tmp_path / "no_tables.duckdb",
+        create_etf_table=False, create_cal_table=False,
+    )
+    cfg = load_sim_config(_rewrite_config(tmp_path, with_db(empty_db)))
+    with pytest.raises(ValueError, match="core.etf_daily"):
+        load_market_bundle(cfg, "512880.SH")
+    with pytest.raises(ValueError, match="core.trade_cal"):
+        load_trade_calendar_from_config(cfg)
+
+    # (c) 表存在但缺标的
+    partial_db = _create_duckdb(
+        tmp_path / "partial.duckdb", symbols=("159330.SZ",),
+    )
+    cfg = load_sim_config(_rewrite_config(tmp_path, with_db(partial_db)))
+    with pytest.raises(ValueError, match="no data rows"):
+        load_market_bundle(cfg, "512880.SH")
+
+
+def _rewrite_config(tmp_path: Path, config: dict) -> Path:
+    path = tmp_path / "rewritten_sim_config.json"
+    write_json(path, config)
+    return path
+
+
+def test_invalid_market_data_source_and_missing_db_path_raise(tmp_path: Path) -> None:
+    base = {
+        "benchmark": "159330.SZ",
+        "upstream_paths": {
+            "quantdatadb_path": "",
+            "corporate_actions_ledger_file": str(tmp_path / "ledger.json"),
+            "regime_history_file": str(tmp_path / "regime.json"),
+            "watchlist_file": str(tmp_path / "watchlist.json"),
+        },
+        "account_defaults": {
+            "initial_capital": 100000.0, "lot_size": 100,
+            "commission_rate": 0.00005, "min_commission": 0.1,
+            "stamp_duty_rate": 0.0, "dividend_reinvest": True,
+        },
+        "strategies": {},
+    }
+
+    # 非法 market_data_source 立刻抛 ValueError。
+    bad_source = dict(base, market_data_source="csv")
+    with pytest.raises(ValueError, match="market_data_source"):
+        load_market_bundle(bad_source, "512880.SH")
+
+    # duckdb 模式下 quantdatadb_path 缺失或为空字符串必须抛 ValueError。
+    with pytest.raises(ValueError, match="quantdatadb_path"):
+        load_sim_config(_write_cfg(tmp_path, dict(base, market_data_source="duckdb")))
+    with pytest.raises(ValueError, match="quantdatadb_path"):
+        load_sim_config(_write_cfg(
+            tmp_path,
+            dict(base, market_data_source="duckdb",
+                 upstream_paths={**base["upstream_paths"], "quantdatadb_path": "  "}),
+        ))
+
+    # tdx 模式仍要求 tdx_daily_dir / trade_calendar_dir 必填。
+    with pytest.raises(ValueError, match="tdx_daily_dir"):
+        load_sim_config(_write_cfg(tmp_path, dict(
+            base, market_data_source="tdx",
+            upstream_paths={
+                k: v for k, v in base["upstream_paths"].items() if k != "quantdatadb_path"
+            },
+        )))
+
+
+def _write_cfg(tmp_path: Path, config: dict) -> Path:
+    path = tmp_path / "cfg.json"
+    write_json(path, config)
+    return path
+
+
+def test_missing_market_data_source_defaults_to_tdx(tmp_path: Path) -> None:
+    # 省略 market_data_source：默认走 tdx（兼容既有测试与旧配置）。
+    config = load_sim_config(_bundle_env(tmp_path, _ledger_payload()))
+    assert config["market_data_source"] == "tdx"
+    bundle = load_market_bundle(_bundle_env(tmp_path, _ledger_payload()), "512880.SH")
+    assert bundle.bars["512880.SH"].attrs.get("source_csv", "").endswith(".csv")
+    dates = load_trade_calendar_from_config(config)
+    assert dates == ["2026-12-01", "2026-12-02"]

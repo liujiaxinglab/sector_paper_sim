@@ -4,7 +4,9 @@
   "configs_dir": "configs",
   "output_dir": "output",
   "archive_dir": "archive",
+  "market_data_source": "duckdb",
   "upstream_paths": {
+    "quantdatadb_path": "../QuantDataDB/market_data.duckdb",
     "tdx_daily_dir": "../QuantData/raw/tdx/vipdoc_parsed",
     "trade_calendar_dir": "../QuantData/raw/baostock/query_trade_dates",
     "corporate_actions_ledger_file": "../QuantData/reference/etf/corporate_actions/latest/corporate_actions_ledger.json",

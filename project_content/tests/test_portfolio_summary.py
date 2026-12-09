@@ -203,7 +203,7 @@ def install_summary_test_context(monkeypatch, tmp_path):
 
     monkeypatch.setattr(portfolio_summary, "load_symbol_ledgers", make_current_ledger)
     monkeypatch.setattr(portfolio_summary, "load_regime_history", lambda _path: None)
-    monkeypatch.setattr(portfolio_summary, "load_trade_calendar", lambda _path: [])
+    monkeypatch.setattr(portfolio_summary, "load_trade_calendar_from_config", lambda _config: [])
     monkeypatch.setattr(portfolio_summary, "_index_account_rows", lambda _ledgers, _account: {})
     monkeypatch.setattr(portfolio_summary, "_buy_stats", lambda _ledgers, _date: {})
     monkeypatch.setattr(portfolio_summary, "build_performance_table", lambda *_args, **_kwargs: [])
