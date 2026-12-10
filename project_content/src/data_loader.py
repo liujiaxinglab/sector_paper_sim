@@ -140,7 +140,6 @@ def _validate_sim_config(
     resolved_base = base_root or REPO_ROOT
     resolved_upstream = dict(upstream)
     for key in (
-        "corporate_actions_ledger_file",
         "regime_history_file",
         "watchlist_file",
     ):
@@ -150,6 +149,25 @@ def _validate_sim_config(
                 f"'upstream_paths.{key}' must be a non-empty string in {source_label}"
             )
         resolved_upstream[key] = str(resolve_config_path(resolved_base, val.strip()))
+
+    # corporate_actions_ledger_file 仅在 tdx（冷备）模式必填；duckdb 模式权益事件改由
+    # QuantDataDB core.etf_adj + core.etf_div 提取，该路径仅作冷备，提供则解析、省略不报错。
+    ledger_val = upstream.get("corporate_actions_ledger_file")
+    if ledger_val is None:
+        if market_data_source == "tdx":
+            raise ValueError(
+                "'upstream_paths.corporate_actions_ledger_file' must be a non-empty string "
+                f"in {source_label}"
+            )
+    else:
+        if not isinstance(ledger_val, str) or not ledger_val.strip():
+            raise ValueError(
+                "'upstream_paths.corporate_actions_ledger_file' must be a non-empty string "
+                f"in {source_label}"
+            )
+        resolved_upstream["corporate_actions_ledger_file"] = str(
+            resolve_config_path(resolved_base, ledger_val.strip())
+        )
 
     # tdx_daily_dir / trade_calendar_dir 仅在 tdx 模式必填；duckdb 模式下仅作冷备，
     # 提供则解析，省略不报错（指向不存在目录由实际读取路径决定，此处不做存在性校验）。
@@ -637,7 +655,7 @@ class CorporateActionsLedger:
     """
 
     schema_version: str
-    as_of: str
+    as_of: str | None
     coverage_by_symbol: dict[str, str]
     cash_dividends_by_symbol: dict[str, list[dict[str, Any]]]
     splits_by_symbol: dict[str, list[dict[str, Any]]]
@@ -774,6 +792,159 @@ def load_corporate_actions_ledger(
         unverified_events=sorted(
             unverified_events, key=lambda event: (event["date"], event["symbol"], event["kind"])
         ),
+    )
+
+
+DUCKDB_EQUITY_SOURCE_LABEL = "duckdb:core.etf_adj+core.etf_div"
+DUCKDB_ADJ_JUMP_REL_TOL = 1e-6
+
+
+def _duckdb_core_tables(db_path: Path) -> set[str]:
+    """Return the table names present in the local QuantDataDB ``core`` schema."""
+    from qri.db.reader import query
+
+    frame = query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'core'",
+        db_path=str(db_path),
+    )
+    return {str(name) for name in frame["table_name"].tolist()}
+
+
+def load_duckdb_corporate_actions(
+    db_path: str | Path,
+    symbols: Sequence[str],
+) -> CorporateActionsLedger:
+    """Extract corporate actions from QuantDataDB ``core.etf_adj`` / ``core.etf_div``.
+
+    duckdb 模式口径（精准版方案 B，与 sector_radar 完全一致）：
+    - 现金分红 = ``core.etf_div``（ex_date 非空且 div_cash_yuan_per_unit > 0，按 ts_code+ex_date 聚合）；
+    - 拆分/合并 = ``core.etf_adj`` 相邻交易日 |curr_adj/prev_adj - 1| > 1e-6，且该 trade_date 不在
+      同标的 ex_date 集合中；factor = prev_adj / curr_adj（与 build_forward_adjusted_daily 的
+      ``split_multipliers[:idx] *= factor`` 口径一致）；
+    - coverage_by_symbol = 各标的 ``core.etf_adj`` 最大 trade_date；无记录则不写入该键，
+      由 ``resolve_coverage_as_of`` 返回 None 交给门禁拦截（不以全局日期冒充覆盖）。
+
+    全程只读，且不访问 corporate_actions_ledger_file（不依赖人工审核 PDF 台账）。
+    """
+    from qri.db.reader import query
+
+    import duckdb
+
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"DuckDB database not found: {path}")
+
+    try:
+        core_tables = _duckdb_core_tables(path)
+    except duckdb.Error as exc:
+        raise ValueError(f"Failed to read core schema tables from {path}: {exc}") from exc
+    has_adj = "etf_adj" in core_tables
+    has_div = "etf_div" in core_tables
+
+    coverage_by_symbol: dict[str, str] = {}
+    dividends: dict[str, list[dict[str, Any]]] = {}
+    splits: dict[str, list[dict[str, Any]]] = {}
+
+    for sym in dict.fromkeys(str(s) for s in symbols):
+        div_by_ex: dict[str, float] = {}
+        if has_div:
+            try:
+                div_df = query(
+                    "SELECT ex_date, SUM(div_cash_yuan_per_unit) AS cash_per_unit "
+                    "FROM core.etf_div WHERE ts_code = ? AND ex_date IS NOT NULL "
+                    "AND div_cash_yuan_per_unit IS NOT NULL AND div_cash_yuan_per_unit > 0 "
+                    "AND div_proc = '实施' "
+                    "GROUP BY ex_date ORDER BY ex_date",
+                    params=[sym],
+                    db_path=str(path),
+                )
+            except duckdb.Error as exc:
+                raise ValueError(
+                    f"Failed to read {DUCKDB_EQUITY_SOURCE_LABEL} dividends for {sym}: {exc}"
+                ) from exc
+            for raw_ex, raw_cash in zip(div_df["ex_date"], div_df["cash_per_unit"]):
+                ex_date = _normalize_iso_date(raw_ex, f"{sym} core.etf_div.ex_date")
+                cash = _parse_positive_float(
+                    raw_cash, f"{sym} core.etf_div[{ex_date}].div_cash_yuan_per_unit"
+                )
+                div_by_ex[ex_date] = div_by_ex.get(ex_date, 0.0) + cash
+
+        dividends[sym] = [
+            {
+                "event_no": idx,
+                "symbol": sym,
+                "kind": "cash_dividend",
+                "ex_date": ex_date,
+                "cash_per_unit": cash,
+                "event_status": "VERIFIED",
+                "source_class": "QuantDataDB.core.etf_div",
+                "source_pdf": None,
+                "source_pdf_sha256": None,
+            }
+            for idx, (ex_date, cash) in enumerate(sorted(div_by_ex.items()), 1)
+        ]
+
+        adj_series: list[tuple[str, float]] = []
+        if has_adj:
+            try:
+                adj_df = query(
+                    "SELECT trade_date, adj_factor FROM core.etf_adj "
+                    "WHERE ts_code = ? ORDER BY trade_date",
+                    params=[sym],
+                    db_path=str(path),
+                )
+            except duckdb.Error as exc:
+                raise ValueError(
+                    f"Failed to read {DUCKDB_EQUITY_SOURCE_LABEL} adj factors for {sym}: {exc}"
+                ) from exc
+            for raw_date, raw_adj in zip(adj_df["trade_date"], adj_df["adj_factor"]):
+                trade_date = _normalize_iso_date(raw_date, f"{sym} core.etf_adj.trade_date")
+                adj_series.append(
+                    (
+                        trade_date,
+                        _parse_positive_float(
+                            raw_adj, f"{sym} core.etf_adj[{trade_date}].adj_factor"
+                        ),
+                    )
+                )
+
+        split_events: list[dict[str, Any]] = []
+        previous: tuple[str, float] | None = None
+        for trade_date, adj in adj_series:
+            if previous is not None and abs(adj / previous[1] - 1.0) > DUCKDB_ADJ_JUMP_REL_TOL:
+                if trade_date not in div_by_ex:
+                    factor = previous[1] / adj
+                    split_events.append(
+                        {
+                            "event_no": len(split_events) + 1,
+                            "symbol": sym,
+                            "kind": "split",
+                            "effective_date": trade_date,
+                            "factor": factor,
+                            "ratio_desc": (
+                                f"core.etf_adj {previous[1]:.6g} -> {adj:.6g}"
+                                f"（factor=prev/curr={factor:.6g}）"
+                            ),
+                            "event_status": "VERIFIED",
+                            "source_class": "QuantDataDB.core.etf_adj",
+                            "source_pdf": None,
+                            "source_pdf_sha256": None,
+                        }
+                    )
+            previous = (trade_date, adj)
+        splits[sym] = split_events
+
+        if adj_series:
+            coverage_by_symbol[sym] = adj_series[-1][0]
+
+    covered = sorted(coverage_by_symbol.values())
+    return CorporateActionsLedger(
+        schema_version=DUCKDB_EQUITY_SOURCE_LABEL,
+        as_of=covered[0] if covered else None,
+        coverage_by_symbol=coverage_by_symbol,
+        cash_dividends_by_symbol=dividends,
+        splits_by_symbol=splits,
+        unverified_events=[],
     )
 
 
@@ -1195,10 +1366,23 @@ def load_market_bundle(
         tdx_daily_dir = Path(upstream["tdx_daily_dir"])
     else:
         raise ValueError(f"Unsupported market_data_source: {market_data_source!r}")
-    ledger_file = Path(upstream["corporate_actions_ledger_file"])
+    ledger_file = Path(upstream["corporate_actions_ledger_file"]) if upstream.get(
+        "corporate_actions_ledger_file"
+    ) else None
     regime_history_file = Path(upstream["regime_history_file"])
 
-    ledger = load_corporate_actions_ledger(ledger_file)
+    # 权益事件源分派：duckdb -> QuantDataDB core.etf_adj + core.etf_div（不读 PDF 台账）；
+    # tdx（冷备）-> corporate_actions_ledger.json 原有口径。
+    if market_data_source == "duckdb":
+        ledger = load_duckdb_corporate_actions(db_path, symbols)
+        corporate_actions_source = DUCKDB_EQUITY_SOURCE_LABEL
+    else:
+        if ledger_file is None:
+            raise ValueError(
+                "upstream_paths.corporate_actions_ledger_file is required in tdx mode"
+            )
+        ledger = load_corporate_actions_ledger(ledger_file)
+        corporate_actions_source = f"ledger:{ledger_file.name}"
     missing = [sym for sym in symbols if sym not in ledger.cash_dividends_by_symbol]
     if missing:
         raise ValueError(
@@ -1262,6 +1446,7 @@ def load_market_bundle(
         # 问题1：门禁覆盖取本标的与基准较早的真实逐标的覆盖截止日；台账无逐标的
         # 字段时退回全局 as_of；有所需标的缺失时为 None（不以全局日期冒充覆盖）。
         "corporate_actions_as_of": resolve_coverage_as_of(ledger, symbols),
+        "corporate_actions_source": corporate_actions_source,
         "corporate_actions_ledger_as_of": ledger.as_of,
         "corporate_actions_coverage_by_symbol": dict(ledger.coverage_by_symbol),
         # 只保留本标的与基准的未确认权益事件，其他标的（含 archived）不阻断。

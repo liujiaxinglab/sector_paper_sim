@@ -13,6 +13,7 @@ from src.data_loader import (
     assess_corporate_actions_gate,
     build_forward_adjusted_daily,
     load_corporate_actions_ledger,
+    load_duckdb_corporate_actions,
     load_duckdb_daily,
     load_market_bundle,
     load_regime_history,
@@ -323,7 +324,14 @@ def _bundle_env(tmp_path: Path, ledger_payload: dict) -> Path:
                 "commission_rate": 0.00005, "min_commission": 0.1,
                 "stamp_duty_rate": 0.0, "dividend_reinvest": True,
             },
-            "strategies": {},
+            "strategies": {
+                "turtle": {"entry_lookback": 55, "exit_lookback": 20, "atr_window": 20},
+                "grid": {
+                    "step_mode": "atr20_locked", "atr_window": 20, "min_step_pct": 0.015,
+                    "grid_levels_each_side": 4, "total_slices": 8,
+                    "initial_slices": 4, "initial_position_ratio": 0.5,
+                },
+            },
         },
     )
     return tmp_path / "sim_config.json"
@@ -483,7 +491,8 @@ DUCKDB_DATES = ["2026-12-01", "2026-12-02", "2026-12-03"]
 
 def _create_duckdb(db_path: Path, *, symbols=("159330.SZ", "512880.SH"), dates=DUCKDB_DATES,
                    extra_etf_rows=(), create_etf_table=True, create_cal_table=True,
-                   cal_rows=None) -> Path:
+                   cal_rows=None, adj_by_symbol=None, div_rows=(),
+                   create_adj_table=True, create_div_table=True) -> Path:
     """Build a minimal QuantDataDB-like .duckdb fixture in tmp_path (never the real DB)."""
     import duckdb
 
@@ -516,14 +525,37 @@ def _create_duckdb(db_path: Path, *, symbols=("159330.SZ", "512880.SH"), dates=D
             ] + [("SZSE", "2026-12-01", 1), ("SZSE", "2026-12-02", 0)]
             for row in rows:
                 con.execute("INSERT INTO core.trade_cal VALUES (?, ?, ?)", list(row))
+        if create_adj_table:
+            con.execute(
+                "CREATE TABLE core.etf_adj ("
+                "trade_date VARCHAR, ts_code VARCHAR, adj_factor DOUBLE, source VARCHAR)"
+            )
+            adj_rows = []
+            if adj_by_symbol is None:
+                for sym in symbols:
+                    for d in dates:
+                        adj_rows.append((d, sym, 1.0, "test"))
+            else:
+                for sym, series in adj_by_symbol.items():
+                    for d, adj in series:
+                        adj_rows.append((str(d), sym, float(adj), "test"))
+            for row in adj_rows:
+                con.execute("INSERT INTO core.etf_adj VALUES (?, ?, ?, ?)", list(row))
+        if create_div_table:
+            con.execute(
+                "CREATE TABLE core.etf_div ("
+                "ts_code VARCHAR, ann_date VARCHAR, ex_date VARCHAR, pay_date VARCHAR, "
+                "div_cash_yuan_per_unit DOUBLE, div_proc VARCHAR, source VARCHAR)"
+            )
+            for row in div_rows:
+                con.execute("INSERT INTO core.etf_div VALUES (?, ?, ?, ?, ?, ?, ?)", list(row))
     return db_path
 
 
 def _duckdb_bundle_env(tmp_path: Path, db_path: Path) -> Path:
-    """sim_config.json for duckdb mode; tdx/calendar dirs intentionally nonexistent."""
+    """sim_config.json for duckdb mode; tdx/calendar dirs and PDF ledger intentionally absent."""
     benchmark, symbol = "159330.SZ", "512880.SH"
     write_json(tmp_path / "regime.json", {"schema_version": "3.0.0", "records_by_symbol": {}})
-    write_json(tmp_path / "ledger.json", _ledger_payload())
     write_json(
         tmp_path / "sim_config.json",
         {
@@ -533,7 +565,6 @@ def _duckdb_bundle_env(tmp_path: Path, db_path: Path) -> Path:
                 "quantdatadb_path": str(db_path),
                 "tdx_daily_dir": str(tmp_path / "no_such_tdx"),
                 "trade_calendar_dir": str(tmp_path / "no_such_cal"),
-                "corporate_actions_ledger_file": str(tmp_path / "ledger.json"),
                 "regime_history_file": str(tmp_path / "regime.json"),
                 "watchlist_file": str(tmp_path / "watchlist.json"),
             },
@@ -542,7 +573,14 @@ def _duckdb_bundle_env(tmp_path: Path, db_path: Path) -> Path:
                 "commission_rate": 0.00005, "min_commission": 0.1,
                 "stamp_duty_rate": 0.0, "dividend_reinvest": True,
             },
-            "strategies": {},
+            "strategies": {
+                "turtle": {"entry_lookback": 55, "exit_lookback": 20, "atr_window": 20},
+                "grid": {
+                    "step_mode": "atr20_locked", "atr_window": 20, "min_step_pct": 0.015,
+                    "grid_levels_each_side": 4, "total_slices": 8,
+                    "initial_slices": 4, "initial_position_ratio": 0.5,
+                },
+            },
         },
     )
     return tmp_path / "sim_config.json"
@@ -727,3 +765,177 @@ def test_missing_market_data_source_defaults_to_tdx(tmp_path: Path) -> None:
     assert bundle.bars["512880.SH"].attrs.get("source_csv", "").endswith(".csv")
     dates = load_trade_calendar_from_config(config)
     assert dates == ["2026-12-01", "2026-12-02"]
+
+
+# ------------------------------------------------- duckdb equity events (精准版方案 B)
+
+
+def test_duckdb_mode_runs_without_corporate_actions_ledger_file(tmp_path: Path) -> None:
+    """duckdb 模式：配置文件与磁盘均无 PDF 台账，权益事件全部来自 core.etf_adj/etf_div。"""
+    db_path = _create_duckdb(
+        tmp_path / "market.duckdb",
+        div_rows=[("512880.SH", None, "2026-12-02", None, 0.02, "实施", "test")],
+    )
+    config_path = _duckdb_bundle_env(tmp_path, db_path)
+    assert not (tmp_path / "ledger.json").exists()
+
+    config = load_sim_config(config_path)  # duckdb 模式 ledger_file 可省略
+    assert "corporate_actions_ledger_file" not in config["upstream_paths"]
+
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["corporate_actions_source"] == "duckdb:core.etf_adj+core.etf_div"
+    assert bundle.metadata["corporate_actions_coverage_by_symbol"] == {
+        "159330.SZ": "2026-12-03", "512880.SH": "2026-12-03",
+    }
+    assert bundle.metadata["corporate_actions_as_of"] == "2026-12-03"
+    assert bundle.dividends["512880.SH"] == {"2026-12-02": pytest.approx(0.02)}
+    assert bundle.splits["512880.SH"] == []
+    assert bundle.metadata["unverified_corporate_action_events"] == []
+
+    # 前复权：除息日 12-02 前收 1.0、分红 0.02 -> factor 0.98
+    adj = bundle.adjusted_bars["512880.SH"]
+    # 前复权只回改除息日之前的价格，最新价与原始价一致（adj_factor 回到 1.0）
+    assert adj["close"].tolist() == pytest.approx([0.98, 1.1, 1.2])
+    assert adj["adj_factor"].tolist() == pytest.approx([0.98, 1.0, 1.0])
+
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"], "2026-12-03",
+        bundle.metadata["unverified_corporate_action_events"],
+    )
+    assert gate["allowed"]
+
+
+def test_duckdb_equity_coverage_lag_blocks_gate(tmp_path: Path) -> None:
+    """core.etf_adj 最大日期落后于目标日 -> 门禁拦截（不以日线/全局日期冒充覆盖）。"""
+    db_path = _create_duckdb(
+        tmp_path / "lag.duckdb",
+        adj_by_symbol={
+            "159330.SZ": [(d, 1.0) for d in DUCKDB_DATES[:2]],
+            "512880.SH": [(d, 1.0) for d in DUCKDB_DATES[:2]],
+        },
+    )
+    config_path = _duckdb_bundle_env(tmp_path, db_path)
+    bundle = load_market_bundle(config_path, "512880.SH")
+    assert bundle.metadata["corporate_actions_coverage_by_symbol"] == {
+        "159330.SZ": "2026-12-02", "512880.SH": "2026-12-02",
+    }
+    assert bundle.metadata["corporate_actions_as_of"] == "2026-12-02"
+
+    gate = assess_corporate_actions_gate(
+        bundle.metadata["corporate_actions_as_of"], "2026-12-03", [],
+    )
+    assert not gate["allowed"]
+    assert "2026-12-02" in " ".join(gate["reasons"])
+
+    # 任一标的在 core.etf_adj 无记录 -> 覆盖缺失 -> 拦截
+    no_adj_db = _create_duckdb(
+        tmp_path / "no_adj.duckdb", create_adj_table=False,
+    )
+    no_adj_bundle = load_market_bundle(_duckdb_bundle_env(tmp_path, no_adj_db), "512880.SH")
+    assert no_adj_bundle.metadata["corporate_actions_coverage_by_symbol"] == {}
+    assert no_adj_bundle.metadata["corporate_actions_as_of"] is None
+    assert no_adj_bundle.metadata["corporate_actions_ledger_as_of"] is None
+    gate_missing = assess_corporate_actions_gate(
+        no_adj_bundle.metadata["corporate_actions_as_of"], "2026-12-03", [],
+    )
+    assert not gate_missing["allowed"]
+
+
+def test_duckdb_equity_events_apply_split_and_dividend_to_engine(tmp_path: Path) -> None:
+    """core.etf_adj 非分红跳变 -> 持仓份额拆分；core.etf_div -> 现金分红派发（端到端引擎）。"""
+    from src.engine import SimulationEngine
+
+    dates = pd.bdate_range(end="2026-12-04", periods=64).strftime("%Y-%m-%d").tolist()
+    start_day, split_day, div_day = dates[-3], dates[-2], dates[-1]
+    rows = []
+    for d in dates:
+        close = 0.5 if d >= split_day else 1.0
+        rows.append((d, "512880.SH", close, close * 1.01, close * 0.99, close, 1000.0, 50000.0))
+        rows.append((d, "159330.SZ", 1.0, 1.01, 0.99, 1.0, 1000.0, 50000.0))
+    adj = {
+        # 1 拆 2：adj 1.0 -> 2.0；除息日 adj 再按分红比例跳变（不得计为拆分）
+        "512880.SH": [
+            (d, 1.0 if d < split_day else (2.0 if d < div_day else 2.0 / (1.0 - 0.05 / 0.5)))
+            for d in dates
+        ],
+        "159330.SZ": [(d, 1.0) for d in dates],
+    }
+    db_path = _create_duckdb(
+        tmp_path / "engine.duckdb",
+        symbols=(),
+        dates=dates,
+        extra_etf_rows=rows,
+        cal_rows=[
+            ("SSE", dt.strftime("%Y-%m-%d"), 1 if dt.weekday() < 5 else 0)
+            for dt in pd.date_range(dates[0], dates[-1], freq="D")
+        ],
+        adj_by_symbol=adj,
+        div_rows=[("512880.SH", None, div_day, None, 0.05, "实施", "test")],
+    )
+    config_path = _duckdb_bundle_env(tmp_path, db_path)
+    bundle = load_market_bundle(config_path, "512880.SH")
+
+    assert [(e["effective_date"], e["factor"]) for e in bundle.splits["512880.SH"]] == [
+        (split_day, pytest.approx(0.5))
+    ]
+    assert bundle.dividends["512880.SH"] == {div_day: pytest.approx(0.05)}
+
+    # 前复权连续：拆分/除息之前 1.0*0.5*0.9=0.45，拆分后原始 0.5*0.9=0.45，
+    # 除息日当日恢复原始价 0.5（adj_factor=1.0，与最新价可比）
+    adj_bars = bundle.adjusted_bars["512880.SH"]
+    by_date = dict(zip(adj_bars["date"].astype(str), adj_bars["close"]))
+    assert by_date[dates[-4]] == pytest.approx(0.45)
+    assert by_date[split_day] == pytest.approx(0.45)
+    assert by_date[div_day] == pytest.approx(0.5)
+
+    symbol_config = {
+        "ticker": "512880.SH", "start_date": start_day,
+        "initial_capital": 100000.0, "lot_size": 100,
+        "commission_rate": 0.00005, "min_commission": 0.1,
+        "stamp_duty_rate": 0.0, "dividend_reinvest": True,
+    }
+    engine = SimulationEngine(bundle, start_date=start_day, symbol_config=symbol_config)
+    engine.step_day(start_day)
+    before = engine.accounts["C"].get_shares("512880.SH")
+    assert before > 0
+
+    split_result = engine.step_day(split_day)
+    split_events_c = [
+        e for e in split_result["events"]
+        if e["event_type"] == "SPLIT" and e["account"] == "C"
+    ]
+    assert split_events_c, "拆分日必须登记 SPLIT 事件"
+    assert split_events_c[0]["factor"] == pytest.approx(0.5)
+    assert split_events_c[0]["old_shares"] == before
+    assert split_events_c[0]["new_shares"] == round(before / 0.5)
+    after = engine.accounts["C"].get_shares("512880.SH")
+    assert after == round(before / 0.5)
+
+    div_result = engine.step_day(div_day)
+    div_events_c = [
+        e for e in div_result["events"]
+        if e["event_type"] == "DIVIDEND_CASH" and e["account"] == "C"
+    ]
+    assert div_events_c, "除息日必须派发现金分红"
+    assert div_events_c[0]["cash_per_unit"] == pytest.approx(0.05)
+    assert div_events_c[0]["div_cash"] == pytest.approx(after * 0.05)
+    assert div_result["accounts"]["C"]["dividend_cash"] == pytest.approx(after * 0.05)
+
+
+def test_duckdb_dividend_excludes_non_implemented_div_proc(tmp_path: Path) -> None:
+    """core.etf_div 仅提取 div_proc='实施' 的行；预案行不得计入或与实施行重复累加。"""
+    db_path = _create_duckdb(
+        tmp_path / "div_proc.duckdb",
+        div_rows=[
+            ("512880.SH", None, "2026-12-02", None, 0.02, "实施", "test"),
+            ("512880.SH", None, "2026-12-02", None, 0.50, "预案", "test"),
+            ("512880.SH", None, "2026-12-03", None, 0.30, "预案", "test"),
+        ],
+    )
+    ledger = load_duckdb_corporate_actions(db_path, ["512880.SH", "159330.SZ"])
+    divs = ledger.cash_dividends_by_symbol["512880.SH"]
+    assert len(divs) == 1
+    assert divs[0]["ex_date"] == "2026-12-02"
+    assert divs[0]["cash_per_unit"] == pytest.approx(0.02)
+    assert ledger.splits_by_symbol["512880.SH"] == []
+    assert ledger.cash_dividends_by_symbol["159330.SZ"] == []
