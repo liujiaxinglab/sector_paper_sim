@@ -58,11 +58,34 @@ class TurtleConfig:
     entry_lookback: int = 55
     exit_lookback: int = 20
 
+    def __post_init__(self) -> None:
+        _validate_turtle_windows(self.entry_lookback, self.exit_lookback)
+
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> TurtleConfig:
-        if data["entry_lookback"] != 55 or data["exit_lookback"] != 20:
-            raise ValueError("Turtle windows must be 55 and 20 trading bars")
-        return cls()
+        entry, exit_ = _validate_turtle_windows(
+            data.get("entry_lookback"), data.get("exit_lookback")
+        )
+        return cls(entry_lookback=entry, exit_lookback=exit_)
+
+
+def _validate_turtle_windows(entry: Any, exit_: Any) -> tuple[int, int]:
+    if type(entry) is not int or entry <= 0:
+        raise ValueError(
+            "Turtle entry_lookback must be a positive integer (bool excluded), "
+            f"got {entry!r}"
+        )
+    if type(exit_) is not int or exit_ <= 0:
+        raise ValueError(
+            "Turtle exit_lookback must be a positive integer (bool excluded), "
+            f"got {exit_!r}"
+        )
+    if entry <= exit_:
+        raise ValueError(
+            "Turtle entry_lookback must be greater than exit_lookback, "
+            f"got entry_lookback={entry}, exit_lookback={exit_}"
+        )
+    return entry, exit_
 
 
 @dataclass(frozen=True)

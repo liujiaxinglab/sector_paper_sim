@@ -15,7 +15,11 @@ from src.data_loader import (
 )
 from src.engine import SimulationEngine
 from src.strategies import (
+    TurtleConfig,
+    TurtleSignal,
     calc_commission,
+    compute_symbol_indicators,
+    evaluate_turtle_signal,
     max_affordable_shares,
     trade_amounts,
 )
@@ -159,6 +163,53 @@ def test_trade_amounts_are_fee_rate_configurable():
     assert notional == 10000.0
     assert commission == pytest.approx(0.5)
     assert duty == 0.0
+
+
+def test_turtle_windows_are_validated_and_20_10_drive_entry_and_exit_signals():
+    turtle = TurtleConfig.from_mapping({"entry_lookback": 20, "exit_lookback": 10})
+    assert turtle == TurtleConfig(20, 10)
+    for invalid in (
+        {"entry_lookback": 20, "exit_lookback": 20},
+        {"entry_lookback": 10, "exit_lookback": 20},
+        {"entry_lookback": 20, "exit_lookback": 0},
+        {"entry_lookback": 0, "exit_lookback": -1},
+        {"entry_lookback": True, "exit_lookback": 10},
+        {"entry_lookback": 20, "exit_lookback": False},
+    ):
+        with pytest.raises(ValueError):
+            TurtleConfig.from_mapping(invalid)
+    with pytest.raises(ValueError):
+        TurtleConfig(20, 20)
+
+    def history(closes: list[float]) -> pd.DataFrame:
+        return pd.DataFrame({
+            "high": [value + 0.01 for value in closes],
+            "low": [value - 0.01 for value in closes],
+            "close": closes,
+        })
+
+    # 较早的 9 根 1.5 高点只在 55 日窗口内；20 日窗口 max=1.0，10 日窗口 min=1.0。
+    base = [1.0] * 30 + [1.5] * 9 + [0.9] * 10 + [1.0] * 10
+    rising = history(base + [1.05])
+    falling = history(base + [0.92])
+    entry_state = compute_symbol_indicators(rising, turtle, 20)
+    exit_state = compute_symbol_indicators(falling, turtle, 20)
+    assert entry_state.entry_channel == pytest.approx(1.0)
+    assert exit_state.exit_channel == pytest.approx(1.0)
+    assert evaluate_turtle_signal(entry_state, current_shares=0, sellable_shares=0) == TurtleSignal(
+        "BUY", 1.0
+    )
+    assert evaluate_turtle_signal(exit_state, current_shares=100, sellable_shares=100) == TurtleSignal(
+        "SELL", 1.0
+    )
+
+    legacy = TurtleConfig(55, 20)
+    legacy_entry = compute_symbol_indicators(rising, legacy, 20)
+    legacy_exit = compute_symbol_indicators(falling, legacy, 20)
+    assert legacy_entry.entry_channel == pytest.approx(1.5)
+    assert legacy_exit.exit_channel == pytest.approx(0.9)
+    assert evaluate_turtle_signal(legacy_entry, current_shares=0, sellable_shares=0) is None
+    assert evaluate_turtle_signal(legacy_exit, current_shares=100, sellable_shares=100) is None
 
 
 # ---------------------------------------------------------------- budgets (单标上限 1.0)

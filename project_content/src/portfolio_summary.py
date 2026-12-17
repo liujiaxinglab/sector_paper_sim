@@ -47,8 +47,30 @@ SUMMARY_DAILY_COLUMNS = (
     "nav", "cum_pnl_amount", "cum_return", "max_drawdown", "note",
 )
 
-TURTLE_EXEC_NOTE = "海龟55/20收盘确认、次日开盘执行；跳空/除权可改变实际成交"
 GRID_EXEC_NOTE = "网格挂单按实际开盘撮合；跳空/除权可改变实际成交"
+
+
+def _turtle_exec_note(turtle_config: TurtleConfig) -> str:
+    return (
+        f"海龟{turtle_config.entry_lookback}/{turtle_config.exit_lookback}"
+        "收盘确认、次日开盘执行"
+    )
+
+
+def _turtle_window_labels(turtle_config: TurtleConfig) -> tuple[str, str]:
+    return (
+        f"{turtle_config.entry_lookback}日突破",
+        f"{turtle_config.exit_lookback}日退出",
+    )
+
+
+def _configured_turtle(config: Mapping[str, Any] | None) -> TurtleConfig:
+    if config is None:
+        return TurtleConfig()
+    try:
+        return TurtleConfig.from_mapping(config["strategies"]["turtle"])
+    except (AttributeError, KeyError, TypeError):
+        return TurtleConfig()
 
 
 @dataclass
@@ -151,17 +173,25 @@ def _max_drawdown_amount(ledger: SymbolLedger, account: str) -> float:
 
 def _turtle_reference(
     ledger: SymbolLedger, account: str, fees: tuple[float, float, float], lot_size: int,
-    bundle: Any = None,
+    bundle: Any = None, turtle_config: TurtleConfig | None = None,
 ) -> tuple[str, str, str]:
-    """常驻显示 B1 的 55 日突破价、20 日退出价及各自收盘确认状态。"""
+    """常驻显示 B1 的入场突破价、退出价及各自收盘确认状态（窗口取自 turtle_config）。"""
     state = ledger.state["accounts"].get(account, {})
     position = (state.get("positions") or {}).get(ledger.ticker) or {}
     shares = int(position.get("shares") or 0)
     equity = float(state.get("equity") or 0.0)
     cash = float(state.get("cash") or 0.0)
     last_date = ledger.last_processed_date
+    if turtle_config is None and bundle is not None:
+        try:
+            turtle_config = TurtleConfig.from_mapping(bundle.config["strategies"]["turtle"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            turtle_config = None
+    if turtle_config is None:
+        turtle_config = TurtleConfig()
+    entry_label, exit_label = _turtle_window_labels(turtle_config)
     if bundle is None or not last_date:
-        return "55日突破 —；20日退出 —", "—", "缺少可用收盘行情，无法计算通道"
+        return f"{entry_label} —；{exit_label} —", "—", "缺少可用收盘行情，无法计算通道"
     try:
         bars = bundle.bars[ledger.ticker]
         dates = bars["date"].tolist()
@@ -169,6 +199,7 @@ def _turtle_reference(
         if end == 0:
             raise ValueError("无历史日线")
         turtle_config = TurtleConfig.from_mapping(bundle.config["strategies"]["turtle"])
+        entry_label, exit_label = _turtle_window_labels(turtle_config)
         atr_window = int(bundle.config["strategies"]["grid"]["atr_window"])
         window = max(turtle_config.entry_lookback, turtle_config.exit_lookback, atr_window) + 1
         history = bars.iloc[max(0, end - window):end]
@@ -179,8 +210,8 @@ def _turtle_reference(
             cutoff_date=last_date,
         )
         indicators = compute_symbol_indicators(adjusted, turtle_config, atr_window)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        return "55日突破 样本不足；20日退出 样本不足", "—", "历史样本不足或行情不可用"
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
+        return f"{entry_label} 样本不足；{exit_label} 样本不足", "—", "历史样本不足或行情不可用"
 
     close = float(indicators.previous_close)
     parts: list[str] = []
@@ -198,8 +229,8 @@ def _turtle_reference(
         exit_price = float(indicators.exit_channel)
         exit_text = f"{exit_price:.4f}（距现价 {(exit_price / close - 1):+.2%}）"
         exit_confirmed = close <= exit_price
-    parts.append(f"55日突破 {entry_text}")
-    parts.append(f"20日退出 {exit_text}")
+    parts.append(f"{entry_label} {entry_text}")
+    parts.append(f"{exit_label} {exit_text}")
 
     commission_rate, min_commission, stamp_duty_rate = fees
     if shares > 0:
@@ -213,8 +244,8 @@ def _turtle_reference(
     else:
         estimated = "—"
     note = (
-        f"收盘 {close:.4f}；55日突破{'已确认' if entry_confirmed else '未确认'}；"
-        f"20日退出{'已确认' if exit_confirmed else '未确认'}"
+        f"收盘 {close:.4f}；{entry_label}{'已确认' if entry_confirmed else '未确认'}；"
+        f"{exit_label}{'已确认' if exit_confirmed else '未确认'}"
     )
     return "；".join(parts), estimated, note
 
@@ -269,9 +300,11 @@ def build_holdings_table(
     lot_size: int,
     config: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    turtle_config = _configured_turtle(config)
     lines = [
         "", "## 持仓与明日参考触发价表", "",
-        "注：海龟55/20收盘确认、次日开盘执行；网格挂单按实际开盘撮合；跳空/除权可改变实际成交。未初始化网格等待实际开盘；无信号写无。",
+        f"注：{_turtle_exec_note(turtle_config)}；网格挂单按实际开盘撮合；"
+        "跳空/除权可改变实际成交。未初始化网格等待实际开盘；无信号写无。",
         "",
         "| 标的 | 策略 | 持股数 | 成本 | 最新价 | 明日参考触发价 | 参考股数 | 说明 |",
         "| --- | --- | ---: | ---: | ---: | --- | ---: | --- |",
@@ -330,7 +363,8 @@ def build_holdings_table(
                 regime = state.get("active_regime") or "—"
                 if regime == "TREND_UP":
                     trigger, estimated, note = _turtle_reference(
-                        ledger, "A", sym_fees, sym_lot_size, bundle_for(ticker)
+                        ledger, "A", sym_fees, sym_lot_size, bundle_for(ticker),
+                        turtle_config=turtle_config,
                     )
                 elif regime == "RANGE_GRID":
                     trigger, estimated, note = _grid_reference(ledger, "A", sym_fees, sym_lot_size)
@@ -343,7 +377,8 @@ def build_holdings_table(
                 )
             elif account == "B1":
                 trigger, estimated, note = _turtle_reference(
-                    ledger, "B1", sym_fees, sym_lot_size, bundle_for(ticker)
+                    ledger, "B1", sym_fees, sym_lot_size, bundle_for(ticker),
+                    turtle_config=turtle_config,
                 )
                 note += lag_suffix(ledger)
                 lines.append(

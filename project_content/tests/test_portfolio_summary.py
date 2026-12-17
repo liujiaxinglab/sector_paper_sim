@@ -10,8 +10,8 @@ from src.engine import ACCOUNT_IDS
 
 from src.data_loader import RegimeHistory
 from src.portfolio_summary import (
-    SymbolLedger, _turtle_reference, build_and_save_summary, build_performance_table,
-    render_summary_latest,
+    SymbolLedger, _turtle_reference, build_and_save_summary, build_holdings_table,
+    build_performance_table, render_summary_latest,
 )
 
 
@@ -144,6 +144,53 @@ def test_turtle_reference_always_shows_both_channels_and_unconfirmed_status():
     assert "距现价" in trigger
     assert "55日突破未确认" in note
     assert "20日退出未确认" in note
+
+
+def test_turtle_reference_and_holdings_note_follow_configured_windows():
+    ticker = "512880.SH"
+    dates = pd.bdate_range(end="2026-12-03", periods=70).strftime("%Y-%m-%d").tolist()
+    closes = [1.0] * len(dates)
+    closes[-30] = 1.02
+    closes[-5] = 0.98
+    bars = pd.DataFrame({
+        "date": dates,
+        "open": closes,
+        "high": [value + 0.005 for value in closes],
+        "low": [value - 0.005 for value in closes],
+        "close": closes,
+    })
+    bundle = SimpleNamespace(
+        bars={ticker: bars},
+        splits={ticker: []},
+        dividends={ticker: {}},
+        config={
+            "strategies": {
+                "turtle": {"entry_lookback": 20, "exit_lookback": 10},
+                "grid": {"atr_window": 20},
+            },
+        },
+    )
+    ledger = make_ledger()
+    trigger, _estimate, note = _turtle_reference(
+        ledger, "B1", (0.00005, 0.1, 0.0), 100, bundle,
+    )
+    assert "20日突破" in trigger and "10日退出" in trigger
+    assert "55日突破" not in trigger and "20日退出" not in trigger
+    assert "20日突破已确认" in note and "10日退出未确认" in note
+
+    holdings = build_holdings_table(
+        [], "2026-12-03", fees=(0.00005, 0.1, 0.0), lot_size=100,
+        config={"strategies": {"turtle": {"entry_lookback": 20, "exit_lookback": 10}}},
+    )
+    assert "注：海龟20/10收盘确认、次日开盘执行；" in holdings[3]
+    legacy = build_holdings_table(
+        [], "2026-12-03", fees=(0.00005, 0.1, 0.0), lot_size=100,
+        config={"strategies": {"turtle": {"entry_lookback": 55, "exit_lookback": 20}}},
+    )
+    assert legacy[3] == (
+        "注：海龟55/20收盘确认、次日开盘执行；网格挂单按实际开盘撮合；"
+        "跳空/除权可改变实际成交。未初始化网格等待实际开盘；无信号写无。"
+    )
 
 
 
