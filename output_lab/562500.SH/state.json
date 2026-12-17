@@ -1,0 +1,160 @@
+{
+  "schema_version": "3.0.0",
+  "symbol": "562500.SH",
+  "benchmark": "159330.SZ",
+  "start_date": "2026-12-17",
+  "initial_capital": 10000.0,
+  "last_processed_date": "2026-12-17",
+  "last_known_closes": {
+    "159330.SZ": 1.256,
+    "562500.SH": 0.897
+  },
+  "accounts": {
+    "A": {
+      "cash": 66.50335000000086,
+      "equity": 9933.50335,
+      "nav": 0.9933503350000001,
+      "peak_equity": 10000.0,
+      "max_drawdown": -0.00664966499999986,
+      "next_trade_id": 2,
+      "positions": {
+        "562500.SH": {
+          "shares": 11000,
+          "avg_cost": 0.90304515
+        }
+      },
+      "symbol_states": {
+        "562500.SH": {
+          "active_regime": "TREND_UP"
+        }
+      }
+    },
+    "B1": {
+      "cash": 66.50335000000086,
+      "equity": 9933.50335,
+      "nav": 0.9933503350000001,
+      "peak_equity": 10000.0,
+      "max_drawdown": -0.00664966499999986,
+      "next_trade_id": 2,
+      "positions": {
+        "562500.SH": {
+          "shares": 11000,
+          "avg_cost": 0.90304515
+        }
+      },
+      "symbol_states": {}
+    },
+    "B2": {
+      "cash": 5033.251675,
+      "equity": 9966.751675,
+      "nav": 0.9966751675,
+      "peak_equity": 10000.0,
+      "max_drawdown": -0.003324832500000041,
+      "next_trade_id": 2,
+      "positions": {
+        "562500.SH": {
+          "shares": 5500,
+          "avg_cost": 0.90304515
+        }
+      },
+      "symbol_states": {
+        "562500.SH": {
+          "grid": {
+            "anchor_price": 0.903,
+            "step": 0.040853658536585374,
+            "slice_budget": 1250.0,
+            "initialized_date": "2026-12-17",
+            "pending_orders": [
+              {
+                "side": "BUY",
+                "level": -4,
+                "price": 0.7554365853658537,
+                "shares": 0
+              },
+              {
+                "side": "BUY",
+                "level": -3,
+                "price": 0.7923274390243902,
+                "shares": 0
+              },
+              {
+                "side": "BUY",
+                "level": -2,
+                "price": 0.8292182926829268,
+                "shares": 0
+              },
+              {
+                "side": "BUY",
+                "level": -1,
+                "price": 0.8661091463414634,
+                "shares": 0
+              },
+              {
+                "side": "SELL",
+                "level": 1,
+                "price": 0.9398908536585366,
+                "shares": 1300
+              },
+              {
+                "side": "SELL",
+                "level": 2,
+                "price": 0.9767817073170731,
+                "shares": 1400
+              },
+              {
+                "side": "SELL",
+                "level": 3,
+                "price": 1.0136725609756099,
+                "shares": 1400
+              },
+              {
+                "side": "SELL",
+                "level": 4,
+                "price": 1.0505634146341463,
+                "shares": 1400
+              }
+            ]
+          }
+        }
+      }
+    },
+    "C": {
+      "cash": 66.50335000000086,
+      "equity": 9933.50335,
+      "nav": 0.9933503350000001,
+      "peak_equity": 10000.0,
+      "max_drawdown": -0.00664966499999986,
+      "next_trade_id": 2,
+      "positions": {
+        "562500.SH": {
+          "shares": 11000,
+          "avg_cost": 0.90304515
+        }
+      },
+      "symbol_states": {
+        "562500.SH": {
+          "bh_initialized": true
+        }
+      }
+    },
+    "D": {
+      "cash": 45.502300000000105,
+      "equity": 9967.9023,
+      "nav": 0.99679023,
+      "peak_equity": 10000.0,
+      "max_drawdown": -0.0032097700000000007,
+      "next_trade_id": 2,
+      "positions": {
+        "159330.SZ": {
+          "shares": 7900,
+          "avg_cost": 1.260063
+        }
+      },
+      "symbol_states": {
+        "159330.SZ": {
+          "bh_initialized": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "ticker": "562500.SH",
+  "start_date": "2026-12-17",
+  "initial_capital": 10000.0,
+  "commission_rate": 5e-05,
+  "min_commission": 0.1,
+  "stamp_duty_rate": 0.0,
+  "lot_size": 100,
+  "dividend_reinvest": true
+}
