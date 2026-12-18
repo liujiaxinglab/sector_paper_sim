@@ -4,17 +4,17 @@
   "benchmark": "159330.SZ",
   "start_date": "2026-12-17",
   "initial_capital": 10000.0,
-  "last_processed_date": "2026-12-17",
+  "last_processed_date": "2026-12-18",
   "last_known_closes": {
-    "159330.SZ": 1.256,
-    "159622.SZ": 1.133
+    "159330.SZ": 1.258,
+    "159622.SZ": 1.145
   },
   "accounts": {
     "A": {
       "cash": 5032.15162,
-      "equity": 10017.35162,
-      "nav": 1.001735162,
-      "peak_equity": 10017.35162,
+      "equity": 10070.15162,
+      "nav": 1.007015162,
+      "peak_equity": 10070.15162,
       "max_drawdown": 0.0,
       "next_trade_id": 2,
       "positions": {
@@ -102,9 +102,9 @@
     },
     "B2": {
       "cash": 5032.15162,
-      "equity": 10017.35162,
-      "nav": 1.001735162,
-      "peak_equity": 10017.35162,
+      "equity": 10070.15162,
+      "nav": 1.007015162,
+      "peak_equity": 10070.15162,
       "max_drawdown": 0.0,
       "next_trade_id": 2,
       "positions": {
@@ -176,9 +176,9 @@
     },
     "C": {
       "cash": 64.30323999999928,
-      "equity": 10034.703239999999,
-      "nav": 1.0034703239999998,
-      "peak_equity": 10034.703239999999,
+      "equity": 10140.30324,
+      "nav": 1.014030324,
+      "peak_equity": 10140.30324,
       "max_drawdown": 0.0,
       "next_trade_id": 2,
       "positions": {
@@ -195,8 +195,8 @@
     },
     "D": {
       "cash": 45.502300000000105,
-      "equity": 9967.9023,
-      "nav": 0.99679023,
+      "equity": 9983.7023,
+      "nav": 0.9983702300000001,
       "peak_equity": 10000.0,
       "max_drawdown": -0.0032097700000000007,
       "next_trade_id": 2,
