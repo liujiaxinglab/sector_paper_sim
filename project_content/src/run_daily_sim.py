@@ -21,12 +21,15 @@ if not __package__:
 
 from src.data_loader import (
     DEFAULT_SIM_CONFIG_PATH,
+    ISO_DATE_PATTERN,
+    REPO_ROOT,
     assess_corporate_actions_gate,
     load_market_bundle,
     load_sim_config,
     load_symbol_config,
     load_trade_calendar_from_config,
     load_watchlist,
+    resolve_config_path,
 )
 from src.engine import ACCOUNT_IDS, ENGINE_SCHEMA_VERSION, SimulationEngine
 from src.portfolio_summary import SUMMARY_DAILY_COLUMNS, build_and_save_summary
@@ -73,6 +76,71 @@ def resolve_target_date(
     if not candidates:
         raise ValueError(f"BS-01 日历中没有 {cutoff} 及之前的交易日")
     return candidates[-1]
+
+
+def _strict_iso_date(raw_value: Any) -> str | None:
+    """Return the strict YYYY-MM-DD date text, or None when the value is invalid."""
+    if not isinstance(raw_value, str):
+        return None
+    text = raw_value.strip()
+    if not ISO_DATE_PATTERN.fullmatch(text):
+        return None
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.isoformat() if parsed.isoformat() == text else None
+
+
+def _resolve_min_start_date(config: Mapping[str, Any]) -> str | None:
+    """Resolve the earliest allowed start date; None means no gate.
+
+    - missing / None / "" -> no gate (formal sim_config.json behavior unchanged);
+    - "regime_history" -> earliest valid record date under records_by_symbol of
+      upstream_paths.regime_history_file (missing file / no valid date -> None);
+    - any other string -> strict YYYY-MM-DD, invalid values raise ValueError.
+    """
+    raw_value = config.get("min_start_date")
+    if raw_value is None or raw_value == "":
+        return None
+    if not isinstance(raw_value, str):
+        raise ValueError(
+            f"min_start_date 必须为 'regime_history' 或 YYYY-MM-DD，实际为 {raw_value!r}"
+        )
+    if raw_value == "regime_history":
+        upstream = config.get("upstream_paths")
+        raw_path = upstream.get("regime_history_file") if isinstance(upstream, Mapping) else None
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        regime_path = resolve_config_path(REPO_ROOT, raw_path.strip())
+        if not regime_path.is_file():
+            return None
+        try:
+            payload = json.loads(regime_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        records_by_symbol = payload.get("records_by_symbol")
+        if not isinstance(records_by_symbol, Mapping):
+            return None
+        dates: list[str] = []
+        for records in records_by_symbol.values():
+            if not isinstance(records, list):
+                continue
+            for record in records:
+                if not isinstance(record, Mapping):
+                    continue
+                resolved = _strict_iso_date(record.get("date"))
+                if resolved is not None:
+                    dates.append(resolved)
+        return min(dates) if dates else None
+    resolved = _strict_iso_date(raw_value)
+    if resolved is None:
+        raise ValueError(
+            f"min_start_date 必须为 'regime_history' 或 YYYY-MM-DD，实际为 {raw_value!r}"
+        )
+    return resolved
 
 
 def _read_sealed_date(output_dir: Path) -> str | None:
@@ -320,6 +388,15 @@ def run_daily_sim(
     watchlist = load_watchlist(config["upstream_paths"]["watchlist_file"])
     trading_dates = load_trade_calendar_from_config(config)
     target = resolve_target_date(as_of, trading_dates, now)
+
+    min_start = _resolve_min_start_date(config)
+    if min_start is not None and target < min_start:
+        print(f"[早于起跑日跳过] 目标 {target} < 最早允许起跑日 {min_start}，绝不提前建账")
+        return {
+            "target": target, "active": list(watchlist["active"]),
+            "results": [], "summary": None, "incomplete": [],
+            "skipped": True, "dry_run": dry_run,
+        }
 
     output_dir = Path(config["output_dir"])
     configs_dir = Path(config["configs_dir"])

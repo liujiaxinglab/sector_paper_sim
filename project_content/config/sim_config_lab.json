@@ -5,6 +5,7 @@
   "output_dir": "output_lab",
   "archive_dir": "archive_lab",
   "market_data_source": "duckdb",
+  "min_start_date": "regime_history",
   "upstream_paths": {
     "quantdatadb_path": "../QuantDataDB/market_data.duckdb",
     "tdx_daily_dir": "../QuantData/raw/tdx/vipdoc_parsed",
